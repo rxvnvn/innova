@@ -87,3 +87,7 @@ innovabootstrap*
 .deps/
 *.Po
 /src/.cache/
+
+# Local work reports and scratch data live outside the repository
+/reports/
+/doc/reports/
