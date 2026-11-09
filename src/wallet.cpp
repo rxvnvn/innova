@@ -1853,6 +1853,45 @@ void CWalletTx::RelayWalletTransaction()
                 RelayTransaction((CTransaction)tx, hash);
         }
     }
+
+    // supporting-tx policy (A): supporting transactions are in-memory only, so after a
+    // restart the loop above sees nothing. Relay the unconfirmed ancestors the
+    // wallet still holds; without them a dependent transaction would be
+    // announced alone and could be dropped by peers as an orphan.
+    if (pwallet && vtxPrev.empty())
+    {
+        std::vector<uint256> vAncestors;
+        {
+            LOCK(pwallet->cs_wallet);
+            for (const CTxIn& txin : vin)
+            {
+                std::map<uint256, CWalletTx>::const_iterator mi =
+                    pwallet->mapWallet.find(txin.prevout.hash);
+                if (mi == pwallet->mapWallet.end())
+                    continue;
+                if (mi->second.IsCoinBase() || mi->second.IsCoinStake())
+                    continue;
+                vAncestors.push_back(mi->first);
+            }
+        }
+        for (size_t i = 0; i < vAncestors.size(); ++i)
+        {
+            const uint256& hashParent = vAncestors[i];
+            CWalletTx parent;
+            {
+                LOCK(pwallet->cs_wallet);
+                std::map<uint256, CWalletTx>::const_iterator mi =
+                    pwallet->mapWallet.find(hashParent);
+                if (mi == pwallet->mapWallet.end())
+                    continue;
+                parent = mi->second;
+            }
+            if (parent.GetDepthInMainChain() >= 1)
+                continue;
+            if (!s16::V2WalletTxidKnown(hashParent))
+                RelayTransaction((CTransaction)parent, hashParent);
+        }
+    }
     if (!(IsCoinBase() || IsCoinStake()))
     {
         uint256 hash = GetHash();

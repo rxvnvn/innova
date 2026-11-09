@@ -4289,6 +4289,47 @@ bool CWalletTx::AcceptWalletTransaction()
                     tx.AcceptToMemoryPool();
             }
         }
+
+        // supporting-tx policy (A): supporting transactions are no longer persisted, so the
+        // list above is empty after a restart. Re-accept the unconfirmed
+        // ancestors the wallet still holds, otherwise a dependent transaction
+        // could be announced to the mempool without them. Nothing is invented:
+        // a parent that is absent from both the wallet and the chain is simply
+        // not re-accepted (fail-closed, same as before).
+        if (pwallet && vtxPrev.empty())
+        {
+            std::vector<uint256> vAncestors;
+            {
+                LOCK(pwallet->cs_wallet);
+                for (const CTxIn& txin : vin)
+                {
+                    std::map<uint256, CWalletTx>::const_iterator mi =
+                        pwallet->mapWallet.find(txin.prevout.hash);
+                    if (mi == pwallet->mapWallet.end())
+                        continue;
+                    if (mi->second.IsCoinBase() || mi->second.IsCoinStake())
+                        continue;
+                    vAncestors.push_back(mi->first);
+                }
+            }
+            for (size_t i = 0; i < vAncestors.size(); ++i)
+            {
+                const uint256& hashParent = vAncestors[i];
+                CWalletTx parent;
+                {
+                    LOCK(pwallet->cs_wallet);
+                    std::map<uint256, CWalletTx>::const_iterator mi =
+                        pwallet->mapWallet.find(hashParent);
+                    if (mi == pwallet->mapWallet.end())
+                        continue;
+                    parent = mi->second; // copy: no pointer outlives the lock
+                }
+                if (parent.GetDepthInMainChain() >= 1)
+                    continue; // confirmed ancestors are already authoritative
+                if (!mempool.exists(hashParent) && !s16_TxidKnownV2(hashParent))
+                    parent.AcceptToMemoryPool();
+            }
+        }
         return AcceptToMemoryPool();
     }
     return false;
