@@ -854,7 +854,26 @@ public:
         }
 
         nSerSize += SerReadWrite(s, *(CMerkleTx*)this, nType, nVersion,ser_action);
-        READWRITE(vtxPrev);
+        if (fRead)
+        {
+            // supporting-tx policy (B): bounded, element-by-element read (see main.h).
+            ReadVtxPrevBounded(s, pthis->vtxPrev, nType, nVersion);
+        }
+        else
+        {
+            // supporting-tx policy (A): supporting transactions are in-memory only.
+            // Persisting them duplicated whole ancestor transactions (measured
+            // records: 12 971 538 B and 28 853 577 B against on-chain 75 465 B
+            // and 81 520 B) and pushed the element count past the reader's
+            // bound, making the record unreadable. The field stays in the
+            // format as an empty vector, so old readers keep working and no
+            // format version change is required.
+            std::vector<CMerkleTx> vtxPrevEmpty;
+            if (fGetSize)
+                nSerSize += ::GetSerializeSize(vtxPrevEmpty, nType, nVersion);
+            else
+                WriteEmptyVtxPrev(s, nType, nVersion);
+        }
         READWRITE(mapValue);
         READWRITE(vOrderForm);
         READWRITE(fTimeReceivedIsTxTime);
@@ -1235,6 +1254,8 @@ public:
 
         // If no confirmations but it's from us, we can still
         // consider it confirmed if all dependencies are confirmed
+        if (!pwallet)
+            return false; // unbound transaction: fail closed, never dereference
         std::map<uint256, const CMerkleTx*> mapPrev;
         std::vector<const CMerkleTx*> vWorkQueue;
         vWorkQueue.reserve(vtxPrev.size()+1);
@@ -1253,7 +1274,7 @@ public:
             if (!pwallet->IsFromMe(*ptx))
                 return false;
 
-            if (mapPrev.empty())
+            if (mapPrev.empty() && !vtxPrev.empty())
             {
                 BOOST_FOREACH(const CMerkleTx& tx, vtxPrev)
                     mapPrev[tx.GetHash()] = &tx;
@@ -1261,9 +1282,25 @@ public:
 
             BOOST_FOREACH(const CTxIn& txin, ptx->vin)
             {
-                if (!mapPrev.count(txin.prevout.hash))
+                std::map<uint256, const CMerkleTx*>::const_iterator itPrev =
+                    mapPrev.find(txin.prevout.hash);
+                if (itPrev != mapPrev.end())
+                {
+                    vWorkQueue.push_back(itPrev->second);
+                    continue;
+                }
+                // supporting-tx policy (A): supporting transactions are no longer persisted,
+                // so after a restart the in-memory list is empty. Resolve the
+                // dependency from the wallet's own map, which holds exactly the
+                // same transactions the persisted list used to carry. A parent
+                // that is nowhere to be found still means "not trusted" - the
+                // fail-closed behaviour is unchanged. std::map node addresses are
+                // stable under insertion, so the pointer stays valid.
+                std::map<uint256, CWalletTx>::const_iterator itWallet =
+                    pwallet->mapWallet.find(txin.prevout.hash);
+                if (itWallet == pwallet->mapWallet.end())
                     return false;
-                vWorkQueue.push_back(mapPrev[txin.prevout.hash]);
+                vWorkQueue.push_back(&itWallet->second);
             }
         }
 

@@ -1211,6 +1211,84 @@ public:
     void setAbandoned() { hashBlock = ABANDON_HASH; }
 };
 
+// ---------------------------------------------------------------------------
+// supporting-tx policy (B) — bounded deserialization of std::vector<CMerkleTx>.
+//
+// The generic container reader (serialize.h) rejects a vector when
+//     count * sizeof(T) > MAX_VECTOR_SIZE (5 000 000)
+// For T = CMerkleTx that compares the *element count* with the *in-memory*
+// struct size (128 B), which has no relation to the serialized size. A valid
+// wallet record with 41 161 / 91 867 supporting transactions was therefore
+// rejected before a single element was read (P0, 2026-11-09:
+// WALLET_VTXPREV_P0_REPORT.md).
+//
+// This overload keeps a hard, fail-closed bound but derives it from the bytes
+// actually present in the stream:
+//   * structural bound: one element needs at least MIN_SERIALIZED_CMERKLETX
+//     bytes, so count > remaining/51 cannot be honest (truncation, inflated
+//     count, garbage -> throw, exactly as before);
+//   * memory bound: count * sizeof(CMerkleTx) <= MAX_SIZE, i.e. the vector may
+//     not claim more resident memory than the existing record-size ceiling
+//     (262 144 elements, 33.5 MB resident). MAX_VECTOR_SIZE itself is NOT
+//     changed and no other vector type is affected.
+// Elements are read one at a time, so no allocation is ever sized from the
+// untrusted count alone.
+static const unsigned int MIN_SERIALIZED_CMERKLETX = 51; // 4+4+1+1+4 + 32+1+4
+
+inline bool GetRemainingStreamBytes(const CDataStream& s, size_t& nRemaining)
+{
+    nRemaining = s.size();
+    return true;
+}
+template <typename Stream>
+inline bool GetRemainingStreamBytes(const Stream&, size_t&)
+{
+    return false;
+}
+
+// ser_streamplaceholder is used by IMPLEMENT_SERIALIZE only to type-check the
+// member signatures; it has no read()/write(). Nothing is read or written there.
+inline void ReadVtxPrevBounded(ser_streamplaceholder&, std::vector<CMerkleTx>&, int, int) {}
+
+// supporting-tx policy (A): write the (empty) supporting-transaction field.
+template <typename Stream>
+void WriteEmptyVtxPrev(Stream& s, int nType, int nVersion)
+{
+    std::vector<CMerkleTx> vEmpty;
+    ::Serialize(s, vEmpty, nType, nVersion);
+}
+inline void WriteEmptyVtxPrev(ser_streamplaceholder&, int, int) {}
+
+template <typename Stream>
+void ReadVtxPrevBounded(Stream& is, std::vector<CMerkleTx>& v, int nType, int nVersion)
+{
+    v.clear();
+    const uint64_t nSize = ReadCompactSize(is);
+
+    size_t nRemaining = 0;
+    if (GetRemainingStreamBytes(is, nRemaining))
+    {
+        if (nSize > (uint64_t)nRemaining / MIN_SERIALIZED_CMERKLETX)
+            throw std::ios_base::failure("vector size too large");
+    }
+    else if (nSize * sizeof(CMerkleTx) > (uint64_t)MAX_VECTOR_SIZE)
+    {
+        // Streams without a bounded buffer (offline file readers) keep the
+        // historical limit; CWalletTx is only persisted through CDataStream.
+        throw std::ios_base::failure("vector size too large");
+    }
+    if (nSize * sizeof(CMerkleTx) > (uint64_t)MAX_SIZE)
+        throw std::ios_base::failure("vector size too large");
+
+    v.reserve((size_t)std::min<uint64_t>(nSize, 4096));
+    for (uint64_t i = 0; i < nSize; ++i)
+    {
+        CMerkleTx tx;
+        ::Unserialize(is, tx, nType, nVersion);
+        v.push_back(tx);
+    }
+}
+
 
 
 
