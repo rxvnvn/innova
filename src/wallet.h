@@ -226,6 +226,11 @@ private:
     bool SelectCoinsForStaking(int64_t nTargetValue, unsigned int nSpendTime, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet, int64_t& nValueRet) const;
     bool SelectCoinsForStakingSPV(std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet) const;
     bool SelectCoins(int64_t nTargetValue, unsigned int nSpendTime, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet, int64_t& nValueRet, const CCoinControl *coinControl=NULL) const;
+    // Same selection over an ALREADY BUILT candidate pool. CreateTransaction
+    // builds the pool once and reuses it across fee-retry iterations instead of
+    // re-walking the whole wallet (and re-resolving every tx's block index
+    // record) on each attempt.
+    bool SelectCoinsFromPool(int64_t nTargetValue, unsigned int nSpendTime, const std::vector<COutput>& vCoins, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet, int64_t& nValueRet, const CCoinControl *coinControl) const;
     // bool SelectCoins(CAmount nTargetValue, unsigned int nSpendTime, std::set<std::pair<const CWalletTx*,unsigned int> >& setCoinsRet, int64_t& nValueRet, const CCoinControl *coinControl = NULL) const;
     CWalletDB *pwalletdbEncryption;
 
@@ -362,6 +367,10 @@ public:
 
     bool AvailableCoinsForStaking(std::vector<COutput>& vCoins, unsigned int nSpendTime) const;
     void AvailableCoins(std::vector<COutput>& vCoins, bool fOnlyConfirmed=true, const CCoinControl *coinControl = NULL) const;
+    // Diagnostics: number of AvailableCoins passes performed by this process
+    // (one per CreateTransaction call; used by fee_retry_pool_tests).
+    static int64_t GetAvailableCoinsCallCount();
+    static void ResetAvailableCoinsCallCount();
 
     bool CreateColdStakeDelegation(const CKeyID& stakerKeyID, const CKeyID& ownerKeyID,
                                    int64_t nValue, CWalletTx& wtxNew, std::string& strError);
@@ -1327,6 +1336,74 @@ public:
                 if (itWallet == pwallet->mapWallet.end())
                     return false;
                 vWorkQueue.push_back(&itWallet->second);
+            }
+        }
+
+        return true;
+    }
+
+    // Memoised variant for callers that already resolved this tx's depth in the
+    // current pass (AvailableCoins). Identical semantics: the depth hint is the
+    // value GetDepthInMainChain() would return for this tx right now, so the
+    // membership/dependency checks below still run for the 0-depth case.
+    bool IsTrusted(int nDepthHint) const
+    {
+        // Quick answer in most cases
+        if (!IsFinal())
+            return false;
+        {
+            LOCK(cs_main);
+            if (!pindexBest || nTime > pindexBest->GetBlockTime())
+                return false;
+            if (g_fAuthoritativeStartup)
+            {
+                BlockIndexSnapshot snapshot;
+                std::string error;
+                if (!ResolveAuthoritativeActiveBlock(hashBlock, &snapshot, &error))
+                    return false;
+            }
+            else if (!mapBlockIndex.count(hashBlock))
+                return false;
+        }
+        int nDepth = nDepthHint;
+        if (nDepth >= 1)
+            return true;
+        if (nDepth < 0)
+            return false;
+        if (fConfChange || !IsFromMe(ISMINE_ALL)) // using wtx's cached debit
+            return false;
+
+        // If no confirmations but it's from us, we can still
+        // consider it confirmed if all dependencies are confirmed
+        std::map<uint256, const CMerkleTx*> mapPrev;
+        std::vector<const CMerkleTx*> vWorkQueue;
+        vWorkQueue.reserve(vtxPrev.size()+1);
+        vWorkQueue.push_back(this);
+        for (unsigned int i = 0; i < vWorkQueue.size(); i++)
+        {
+            const CMerkleTx* ptx = vWorkQueue[i];
+
+            if (!ptx->IsFinal())
+                return false;
+            int nPDepth = (ptx == this) ? nDepthHint : ptx->GetDepthInMainChain();
+            if (nPDepth >= 1)
+                continue;
+            if (nPDepth < 0)
+                return false;
+            if (!pwallet->IsFromMe(*ptx))
+                return false;
+
+            if (mapPrev.empty())
+            {
+                BOOST_FOREACH(const CMerkleTx& tx, vtxPrev)
+                    mapPrev[tx.GetHash()] = &tx;
+            }
+
+            BOOST_FOREACH(const CTxIn& txin, ptx->vin)
+            {
+                if (!mapPrev.count(txin.prevout.hash))
+                    return false;
+                vWorkQueue.push_back(mapPrev[txin.prevout.hash]);
             }
         }
 

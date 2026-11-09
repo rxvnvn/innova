@@ -1213,6 +1213,10 @@ public:
     int GetDepthInMainChain() const { CBlockIndex *pindexRet; return GetDepthInMainChain(pindexRet); }
     bool IsInMainChain() const { CBlockIndex *pindexRet; return GetDepthInMainChainINTERNAL(pindexRet) > 0; }
     int GetBlocksToMaturity() const;
+    // Call-local memoisation: when the caller has already resolved this tx's
+    // depth in the current pass (AvailableCoins does), reuse it instead of
+    // paying a second by-value block-index resolution. Identical semantics.
+    int GetBlocksToMaturity(int nDepthHint) const;
     bool AcceptToMemoryPool();
     bool isAbandoned() const { return (hashBlock == ABANDON_HASH); }
     void setAbandoned() { hashBlock = ABANDON_HASH; }

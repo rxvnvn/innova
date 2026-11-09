@@ -2318,9 +2318,19 @@ void CWallet::RequestSPVTransactions(CNode* pnode, int nStartHeight)
 // coin availability is checked under LOCK2(cs_main, cs_wallet).
 // Callers that use the result for spending (e.g. CreateTransaction) must also hold
 // cs_wallet to prevent TOCTOU race between availability check and coin reservation.
+// Diagnostics counter: one increment per AvailableCoins pass. Used by the
+// regression tests to prove CreateTransaction builds the pool exactly once even
+// when the fee retry loop runs several iterations.
+static int64_t g_nAvailableCoinsCalls = 0;
+
+int64_t CWallet::GetAvailableCoinsCallCount() { return g_nAvailableCoinsCalls; }
+void CWallet::ResetAvailableCoinsCallCount() { g_nAvailableCoinsCalls = 0; }
+
 void CWallet::AvailableCoins(vector<COutput>& vCoins, bool fOnlyConfirmed, const CCoinControl *coinControl) const
 {
+    ++g_nAvailableCoinsCalls;
     vCoins.clear();
+
 
     {
         LOCK2(cs_main, cs_wallet);
@@ -2331,16 +2341,21 @@ void CWallet::AvailableCoins(vector<COutput>& vCoins, bool fOnlyConfirmed, const
             if (!pcoin->IsFinal())
                 continue;
 
-            if (fOnlyConfirmed && !pcoin->IsTrusted())
+            // ONE by-value depth resolution per wallet tx for this pass.
+            // IsTrusted()/GetBlocksToMaturity()/COutput all reuse it; they used
+            // to resolve the same hash up to three more times each, which on a
+            // 5k-tx wallet is the dominant cost of the coin pool.
+            const int nDepth = pcoin->GetDepthInMainChain();
+
+            if (fOnlyConfirmed && !pcoin->IsTrusted(nDepth))
                 continue;
 
-            if (pcoin->IsCoinBase() && pcoin->GetBlocksToMaturity() > 0)
+            if (pcoin->IsCoinBase() && pcoin->GetBlocksToMaturity(nDepth) > 0)
                 continue;
 
-            if(pcoin->IsCoinStake() && pcoin->GetBlocksToMaturity() > 0)
+            if(pcoin->IsCoinStake() && pcoin->GetBlocksToMaturity(nDepth) > 0)
                 continue;
 
-            int nDepth = pcoin->GetDepthInMainChain();
             if (nDepth < 0)
                 continue;
 
@@ -3108,6 +3123,11 @@ bool CWallet::SelectCoins(int64_t nTargetValue, unsigned int nSpendTime, set<pai
     AvailableCoins(vCoins, true, coinControl);
     txlat::Mark("coinspool", (int64_t)vCoins.size());
 
+    return SelectCoinsFromPool(nTargetValue, nSpendTime, vCoins, setCoinsRet, nValueRet, coinControl);
+}
+
+bool CWallet::SelectCoinsFromPool(int64_t nTargetValue, unsigned int nSpendTime, const vector<COutput>& vCoins, set<pair<const CWalletTx*,unsigned int> >& setCoinsRet, int64_t& nValueRet, const CCoinControl* coinControl) const
+{
     // coin control -> return all selected outputs (we want all selected to go into the transaction for sure)
     if (coinControl && coinControl->HasSelected())
     {
@@ -3422,6 +3442,15 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
                                                           nLockedBefore);
         {
             nFeeRet = nTransactionFee;
+            // Build the eligible-coin pool ONCE for this CreateTransaction.
+            // A fee retry only raises nFeeRet (the target value); it never
+            // changes which coins are eligible. Re-walking mapWallet and
+            // re-resolving every tx's block-index record on each attempt was
+            // therefore pure waste — three full by-value passes per send on a
+            // 5k-tx wallet.
+            std::vector<COutput> vCoins;
+            AvailableCoins(vCoins, true, coinControl);
+            txlat::Mark("coinspool", (int64_t)vCoins.size());
             while (true)
             {
                 wtxNew.vin.clear();
@@ -3471,7 +3500,7 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
                 // Choose coins to use
                 set<pair<const CWalletTx*,unsigned int> > setCoins;
                 int64_t nValueIn = 0;
-                if (!SelectCoins(nTotalValue, wtxNew.nTime, setCoins, nValueIn, coinControl))
+                if (!SelectCoinsFromPool(nTotalValue, wtxNew.nTime, vCoins, setCoins, nValueIn, coinControl))
                 {
                     strFailReason = _("Insufficient funds");
                     return false;
