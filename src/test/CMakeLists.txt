@@ -31,7 +31,8 @@ set(INNOVA_CTEST_SUITES
     pos_reorg_tests
     reorg_314_store_tests
     supply_invariant_tests
-    startup_memory_invariants_tests)
+    startup_memory_invariants_tests
+    wallet_vtxprev_bounds_tests)
 
 if(UNIX AND TARGET innovad)
     add_test(NAME daemon_startup_exit_status COMMAND sh
