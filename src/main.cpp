@@ -4382,6 +4382,18 @@ int CMerkleTx::GetBlocksToMaturity() const
     return max(0, nWalletMaturity - GetDepthInMainChain());
 }
 
+// Memoised variant: caller passes the depth it already resolved for this tx in
+// the current wallet pass. Avoids a second by-value block-index resolution of
+// the same hash. Only the depth source differs; arithmetic is identical.
+int CMerkleTx::GetBlocksToMaturity(int nDepthHint) const
+{
+    if (!(IsCoinBase() || IsCoinStake()))
+        return 0;
+    int nWalletMaturity = fRegTest ? nCoinbaseMaturity : nCoinbaseMaturity + 10;
+    return max(0, nWalletMaturity - nDepthHint);
+}
+
+
 
 bool CMerkleTx::AcceptToMemoryPool()
 {
