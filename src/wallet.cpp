@@ -1483,6 +1483,15 @@ void CWalletTx::AddSupportingTransactions()
 {
     vtxPrev.clear();
 
+    // WALLET-RCA-1207: hard structural bounds. vtxPrev is supporting/history
+    // data only (it is no longer persisted at all, see the serialization policy
+    // in wallet.h), so a depth computation that fails to reach COPY_DEPTH must
+    // never be able to turn one outgoing transaction into an unbounded copy of
+    // the chain ancestry. Before this bound a single 573-input send produced
+    // 48 085 entries / 14 670 755 bytes.
+    static const size_t MAX_VTXPREV_SUPPORT = 500;
+    static const size_t MAX_SUPPORT_WORKQUEUE = 20000;
+
     const int COPY_DEPTH = 3;
     if (SetMerkleBranch() < COPY_DEPTH)
     {
@@ -1497,6 +1506,20 @@ void CWalletTx::AddSupportingTransactions()
             set<uint256> setAlreadyDone;
             for (unsigned int i = 0; i < vWorkQueue.size(); i++)
             {
+                if (vtxPrev.size() >= MAX_VTXPREV_SUPPORT)
+                {
+                    printf("WARNING: AddSupportingTransactions() : supporting set capped at %" PRIszu
+                           " entries (input %u of %" PRIszu ")\n",
+                           MAX_VTXPREV_SUPPORT, i, vWorkQueue.size());
+                    break;
+                }
+                if (vWorkQueue.size() > MAX_SUPPORT_WORKQUEUE)
+                {
+                    printf("WARNING: AddSupportingTransactions() : ancestor work queue capped at %" PRIszu
+                           " entries (supporting %" PRIszu ")\n",
+                           MAX_SUPPORT_WORKQUEUE, vtxPrev.size());
+                    break;
+                }
                 uint256 hash = vWorkQueue[i];
                 if (setAlreadyDone.count(hash))
                     continue;
