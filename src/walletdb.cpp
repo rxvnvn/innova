@@ -236,12 +236,23 @@ public:
     bool fAnyUnordered;
     int nFileVersion;
     vector<uint256> vWalletUpgrade;
+    // WALLET-RCA-1207: per-record read-failure accounting. "skipped" means the
+    // record could not be deserialized at all (it is absent from the in-memory
+    // wallet); it is counted separately from the transactions that parsed but
+    // could not be bound, and from address-book records. Bounded samples carry
+    // enough detail to identify the record without dumping its content.
+    unsigned int nReadFailures;
+    unsigned int nTxReadFailures;
+    unsigned int nTxReadFailuresVectorLimit;
+    unsigned int nAddrBookReadFailures;
+    vector<string> vReadFailureSamples;
 
     CWalletScanState() {
         nKeys = nCKeys = nKeyMeta = 0;
         fIsEncrypted = false;
         fAnyUnordered = false;
         nFileVersion = 0;
+        nReadFailures = nTxReadFailures = nTxReadFailuresVectorLimit = nAddrBookReadFailures = 0;
     }
 };
 
@@ -325,6 +336,11 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
              CWalletScanState &wss, string& strType, string& strErr,
              const CPreparedKeyRecord* pPrepared)
 {
+    // WALLET-RCA-1207: keep enough context to explain a failed read. The record
+    // value is never logged; only its length, how much of it was consumed and the
+    // exception text are (that is what identifies a serializer/limit defect).
+    const unsigned int nValueBytes = (unsigned int)ssValue.size();
+    string strDiagId;
     try {
         // Unserialize
         // Taking advantage of the fact that pair serialization
@@ -334,12 +350,14 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
         {
             string strAddress;
             ssKey >> strAddress;
+            strDiagId = strAddress;
             ssValue >> pwallet->mapAddressBook[CBitcoinAddress(strAddress).Get()];
         }
         else if (strType == "tx")
         {
             uint256 hash;
             ssKey >> hash;
+            strDiagId = hash.ToString();
             // Parse into a LOCAL object and publish it only after every check passed.
             // Publishing first (mapWallet[hash] = default) leaves an unbound,
             // default-constructed CWalletTx behind whenever the value fails to
@@ -600,8 +618,46 @@ ReadKeyValue(CWallet* pwallet, CDataStream& ssKey, CDataStream& ssValue,
 	    ssValue >> adrenalineNodeConfig;
 	    pwallet->mapMyAdrenalineNodes.insert(make_pair(sAlias, adrenalineNodeConfig));
 	}
+    } catch (const std::exception& e)
+    {
+        // WALLET-RCA-1207: a failed record must say WHAT failed without dumping
+        // the record. consumed/remaining locate the failure inside the value; the
+        // exception text distinguishes the container limit ("vector size too
+        // large") from truncation and from a bad hash/CheckTransaction.
+        const unsigned int nRemaining = (unsigned int)ssValue.size();
+        const unsigned int nConsumed = nValueBytes > nRemaining ? nValueBytes - nRemaining : 0;
+        const std::string strWhat = e.what();
+        const bool fVectorLimit = strWhat.find("vector size too large") != std::string::npos;
+        wss.nReadFailures++;
+        if (strType == "tx")
+        {
+            wss.nTxReadFailures++;
+            if (fVectorLimit)
+                wss.nTxReadFailuresVectorLimit++;
+        }
+        else if (strType == "name")
+            wss.nAddrBookReadFailures++;
+        if (wss.vReadFailureSamples.size() < 8)
+            wss.vReadFailureSamples.push_back(strprintf(
+                "type=%s id=%s value_bytes=%u consumed=%u remaining=%u vector_limit=%s error=%s",
+                strType.c_str(), strDiagId.c_str(), nValueBytes, nConsumed, nRemaining,
+                fVectorLimit ? "yes" : "no", strWhat.c_str()));
+        strErr = wss.vReadFailureSamples.back();
+        return false;
     } catch (...)
     {
+        wss.nReadFailures++;
+        if (strType == "tx")
+            wss.nTxReadFailures++;
+        else if (strType == "name")
+            wss.nAddrBookReadFailures++;
+        if (wss.vReadFailureSamples.size() < 8)
+            wss.vReadFailureSamples.push_back(strprintf(
+                "type=%s id=%s value_bytes=%u consumed=%u remaining=%u error=unknown exception",
+                strType.c_str(), strDiagId.c_str(), nValueBytes,
+                nValueBytes > (unsigned int)ssValue.size() ? nValueBytes - (unsigned int)ssValue.size() : 0,
+                (unsigned int)ssValue.size()));
+        strErr = wss.vReadFailureSamples.back();
         return false;
     }
     return true;
@@ -807,6 +863,24 @@ DBErrors CWalletDB::LoadWallet(CWallet* pwallet)
 
     if (fNoncriticalErrors && result == DB_LOAD_OK)
         result = DB_NONCRITICAL_ERROR;
+
+    // WALLET-RCA-1207: report per-record read failures in a form that names the
+    // defect (record type, id, value size, bytes consumed, exception text) instead
+    // of a single generic warning, and publish the counters so getinfo can report
+    // skipped records separately from unbound ones. Must run BEFORE the early
+    // return below: a degraded load returns here.
+    if (wss.nReadFailures > 0)
+    {
+        pwallet->nWalletSkippedTxRecords = wss.nTxReadFailures;
+        pwallet->nWalletSkippedAddrRecords = wss.nAddrBookReadFailures;
+        pwallet->nWalletUnreadableVectorLimit = wss.nTxReadFailuresVectorLimit;
+        pwallet->vWalletReadFailureSamples = wss.vReadFailureSamples;
+        printf("WALLET_LOAD_READ_FAILURES read=%u tx=%u tx_vector_limit=%u addr=%u\n",
+               wss.nReadFailures, wss.nTxReadFailures,
+               wss.nTxReadFailuresVectorLimit, wss.nAddrBookReadFailures);
+        for (size_t i = 0; i < wss.vReadFailureSamples.size(); ++i)
+            printf("WALLET_LOAD_READ_FAILURE %s\n", wss.vReadFailureSamples[i].c_str());
+    }
 
     // Any wallet corruption at all: skip any rewriting or
     // upgrading, we don't want to make it worse.

@@ -652,6 +652,16 @@ Value getinfo(const Array& params, bool fHelp)
     {
         obj.push_back(Pair("wallet_integrity_reason", walletDegradedReason));
         obj.push_back(Pair("wallet_integrity_bad_txs", (int)pwalletMain->vWalletDegradedTxids.size()));
+        // WALLET-RCA-1207: skipped (unreadable, absent) and unbound (parsed but not
+        // bound) records are different failures and are reported separately, with
+        // a bounded sample that identifies each unreadable record.
+        obj.push_back(Pair("wallet_integrity_skipped_txs", (int)pwalletMain->nWalletSkippedTxRecords));
+        obj.push_back(Pair("wallet_integrity_skipped_addr", (int)pwalletMain->nWalletSkippedAddrRecords));
+        obj.push_back(Pair("wallet_integrity_unreadable_vector_limit", (int)pwalletMain->nWalletUnreadableVectorLimit));
+        Array arrFailures;
+        for (size_t i = 0; i < pwalletMain->vWalletReadFailureSamples.size(); ++i)
+            arrFailures.push_back(pwalletMain->vWalletReadFailureSamples[i]);
+        obj.push_back(Pair("wallet_integrity_read_failures", arrFailures));
     }
     if (fRPCPerfTrace)
         RPCPERF_LOG("RPCPERF rpc=getinfo section=wallet_aggregates duration_us=%lld\n",
