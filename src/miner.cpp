@@ -1009,6 +1009,13 @@ void RunCPUMinerWorker(CCPUMinerController& controller, CWallet* pwallet,
     if (nExtraNonce == 0)
         nExtraNonce = nWorkerId + 1;
 
+    // WALLET-RCA-1207: per-worker CreateNewBlock failure state (see the failure
+    // branch below). Function scope so it survives the loop and is reset once a
+    // template is produced again.
+    int64_t nLastCreateFailLogUs = 0;
+    unsigned int nSuppressedCreateFailLogs = 0;
+    unsigned int nConsecutiveCreateFailures = 0;
+
     while (!controller.ShouldStop(nSessionId))
     {
         bool fNoNodes;
@@ -1048,11 +1055,30 @@ void RunCPUMinerWorker(CCPUMinerController& controller, CWallet* pwallet,
         if (!pblock.get())
         {
             reservekey.ReturnKey();
-            printf("CPUMiner: CreateNewBlock failed, retrying...\n");
+            // WALLET-RCA-1207: this branch is taken on every pass while the cause
+            // persists (e.g. a degraded wallet: "CreateNewBlock(): wallet is
+            // degraded"). With 8 workers and a 1 s pause it wrote ~8 lines/s —
+            // 175 218 lines and a ~495 MB debug.log in one day. Log the first
+            // failure at once, then at most once per 60 s per worker with a
+            // suppressed counter, and back the retry off after repeated failures.
+            const int64_t nNowUs = GetTimeMicros();
+            ++nConsecutiveCreateFailures;
+            if (nLastCreateFailLogUs == 0 || nNowUs - nLastCreateFailLogUs >= 60 * 1000000LL)
+            {
+                printf("CPUMiner: CreateNewBlock failed, retrying... (worker %u, consecutive=%u, suppressed=%u)\n",
+                       nWorkerId, nConsecutiveCreateFailures, nSuppressedCreateFailLogs);
+                nLastCreateFailLogUs = nNowUs;
+                nSuppressedCreateFailLogs = 0;
+            }
+            else
+                ++nSuppressedCreateFailLogs;
             controller.NotePaused(nWorkerId, CCPUMinerController::PAUSE_CREATEBLOCK_FAILED);
-            controller.WaitForStop(nSessionId, 1000);
+            controller.WaitForStop(nSessionId, nConsecutiveCreateFailures < 5 ? 1000 : 5000);
             continue;
         }
+        nConsecutiveCreateFailures = 0;
+        nLastCreateFailLogUs = 0;
+        nSuppressedCreateFailLogs = 0;
 
         CPUMiningWorkIdentity identityAfter = CaptureCurrentCPUMiningWorkIdentity();
         if (!CPUMiningWorkIdentityMatches(identityBefore, identityAfter, true) ||
