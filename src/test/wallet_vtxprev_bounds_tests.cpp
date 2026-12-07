@@ -10,12 +10,14 @@
 //     inflated counts, non-canonical CompactSize and absurd memory claims.
 
 #include "wallet.h"
+#include "walletdb.h"
 #include "main.h"
 #include "util.h"
 #include "version.h"
 #include "serialize.h"
 
 #include <boost/test/unit_test.hpp>
+#include <boost/filesystem.hpp>
 
 #include <vector>
 
@@ -111,6 +113,29 @@ CWalletTx ReadBlob(const std::vector<unsigned char>& blob)
     s >> w;
     return w;
 }
+
+// Raw bytes as a wallet value: no length prefix, so ReadKeyValue sees exactly
+// the bytes a historical writer produced (plus the injected defect).
+struct RawWalletValue
+{
+    std::vector<unsigned char> v;
+    IMPLEMENT_SERIALIZE(
+        for (size_t i = 0; i < v.size(); ++i)
+            READWRITE(v[i]);
+    )
+};
+
+// CDB::Write is protected; the test needs to store a record that no public
+// writer can produce (a deliberately unreadable one).
+class CTestWalletDB : public CWalletDB
+{
+public:
+    explicit CTestWalletDB(const std::string& strFile) : CWalletDB(strFile) {}
+    bool WriteRawValue(const std::string& strType, const uint256& hash, const RawWalletValue& value)
+    {
+        return CDB::Write(std::make_pair(strType, hash), value, true);
+    }
+};
 
 } // namespace
 
@@ -262,6 +287,54 @@ BOOST_AUTO_TEST_CASE(reader_empty_record_unchanged)
     std::vector<unsigned char> blob2(s2.begin(), s2.end());
     BOOST_CHECK(blob == blob2);
     BOOST_CHECK_EQUAL(back.vtxPrev.size(), 0u);
+}
+
+// WALLET-RCA-1207: a record the reader cannot parse must be REPORTED and counted,
+// not silently skipped. Drives the real CWalletDB::LoadWallet path over a BDB that
+// contains one tx record whose vtxPrev count is impossible, and asserts the
+// counters that getinfo exposes (skipped tx vs unbound are different failures).
+BOOST_AUTO_TEST_CASE(load_reports_unreadable_tx_record)
+{
+    const std::string strFile = "wallet-vtxprev-corrupt-test.dat";
+    boost::filesystem::remove(GetDataDir() / strFile);
+
+    CWalletTx bad = MakeWalletTx(1);
+    const uint256 hashBad = bad.GetHash();
+    {
+        CTestWalletDB db(strFile);
+        // Historical layout with an impossible supporting count: the transaction
+        // itself parses, the vtxPrev vector cannot (count > remaining/51).
+        RawWalletValue raw;
+        raw.v = SerializeHistorical(bad, std::vector<CMerkleTx>(), 0x7fffffffULL);
+        BOOST_REQUIRE(db.WriteRawValue("tx", hashBad, raw));
+    }
+
+    // Loading must degrade, must not crash, and must say which record failed.
+    const bool fHadRescan = mapArgs.count("-rescan") > 0;
+    const std::string strRescan = fHadRescan ? mapArgs["-rescan"] : std::string();
+    CWallet wallet(strFile);
+    bool fFirstRunRet = false;
+    const DBErrors err = wallet.LoadWallet(fFirstRunRet);
+    if (fHadRescan) mapArgs["-rescan"] = strRescan; else mapArgs.erase("-rescan");
+
+    BOOST_CHECK_EQUAL((int)err, (int)DB_NONCRITICAL_ERROR);
+    BOOST_CHECK(wallet.IsWalletDegraded());
+    BOOST_CHECK_EQUAL(wallet.mapWallet.count(hashBad), 0u);          // never published
+    BOOST_CHECK_EQUAL(wallet.nWalletSkippedTxRecords, 1u);           // skipped, not unbound
+    BOOST_REQUIRE_EQUAL(wallet.vWalletReadFailureSamples.size(), 1u);
+    const std::string& s = wallet.vWalletReadFailureSamples[0];
+    // The sample must NAME the record and the failure, whatever the exception is.
+    BOOST_CHECK_MESSAGE(s.find("type=tx") != std::string::npos, "sample: " << s);
+    BOOST_CHECK_MESSAGE(s.find(hashBad.ToString()) != std::string::npos, "sample: " << s);
+    BOOST_CHECK_MESSAGE(s.find("value_bytes=") != std::string::npos, "sample: " << s);
+    BOOST_CHECK_MESSAGE(s.find("consumed=") != std::string::npos, "sample: " << s);
+    BOOST_CHECK_MESSAGE(s.find("remaining=") != std::string::npos, "sample: " << s);
+    BOOST_CHECK_MESSAGE(s.find("error=") != std::string::npos, "sample: " << s);
+    // The limit counter is consistent with what the message says.
+    const bool fLimit = s.find("vector_limit=yes") != std::string::npos;
+    BOOST_CHECK_EQUAL(wallet.nWalletUnreadableVectorLimit, fLimit ? 1u : 0u);
+
+    boost::filesystem::remove(GetDataDir() / strFile);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
