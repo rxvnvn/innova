@@ -295,6 +295,10 @@ public:
         fWalletDegraded = false;
         strWalletDegradedReason.clear();
         vWalletDegradedTxids.clear();
+        nWalletSkippedTxRecords = 0;
+        nWalletSkippedAddrRecords = 0;
+        nWalletUnreadableVectorLimit = 0;
+        vWalletReadFailureSamples.clear();
     }
 
     // Wallet load integrity. Set when the load reported unreadable records; while
@@ -302,6 +306,13 @@ public:
     bool fWalletDegraded;
     std::string strWalletDegradedReason;
     std::vector<uint256> vWalletDegradedTxids;
+    // "skipped" = record unreadable during load (absent from the in-memory wallet),
+    // "unbound" = vWalletDegradedTxids (parsed but not bound to this wallet).
+    // These are different failures and are reported separately.
+    unsigned int nWalletSkippedTxRecords;
+    unsigned int nWalletSkippedAddrRecords;
+    unsigned int nWalletUnreadableVectorLimit;
+    std::vector<std::string> vWalletReadFailureSamples;
 
     bool IsWalletDegraded() const { return fWalletDegraded; }
 

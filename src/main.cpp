@@ -3773,6 +3773,32 @@ int CMerkleTx::SetMerkleBranch(const CBlock* pblock)
     // Fill in merkle branch
     vMerkleBranch = pblock->GetMerkleBranch(nIndex);
 
+    // Depth in the main chain.
+    //
+    // WALLET-RCA-1207: under BY_VALUE_AUTHORITATIVE startup the legacy
+    // mapBlockIndex is EMPTY by design (getmemorydiagnostics reports
+    // mapBlockIndex_count=0), so the historical lookup below always missed and
+    // this function returned a FALSE depth 0 for every transaction that really
+    // was in a block. CWalletTx::AddSupportingTransactions() reads a depth
+    // below COPY_DEPTH as "walk one more level of ancestors", so one outgoing
+    // send with 573 inputs walked the entire ancestry of its inputs (measured:
+    // 48 085 CMerkleTx, 14 670 755-byte wallet record) and the wallet could not
+    // be deserialized on the next start. In authoritative mode the depth must
+    // come from the same seam authority GetDepthInMainChainINTERNAL() uses; the
+    // legacy branch is unchanged.
+    if (g_fAuthoritativeStartup)
+    {
+        const ColdHotSeamNavigator* nav = GetBlockIndexStakingNavigator();
+        if (!nav)
+            return 0; // authority failure: fail closed
+        int depth = 0;
+        std::string error;
+        const ColdHotSeamResult r = nav->GetHybridSvmMaturityAuthorityR(
+            BlockIndexLogicalId(hashBlock), GetHash(), vMerkleBranch, nIndex,
+            &depth, &error);
+        return r == COLD_HOT_SEAM_OK ? depth : 0;
+    }
+
     // Is the tx in a block that's in the main chain
     map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(hashBlock);
     if (mi == mapBlockIndex.end())
