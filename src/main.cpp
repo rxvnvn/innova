@@ -365,7 +365,9 @@ static bpmr::TransitionOutcome BpmRunBlockTransition(
             CCriticalBlock* pOuter = BlockPathGetOuterCsMainLock();
             pLocalCsMain->Unlock();
             if (pOuter) pOuter->Unlock();
+            const int nExtra = ReleaseAllLockLevels(cs_main, "cs_main", __FILE__, __LINE__);
             MilliSleep(2);
+            AcquireLockLevels(cs_main, nExtra, "cs_main", __FILE__, __LINE__);
             if (pOuter) pOuter->Lock();
             pLocalCsMain->Lock();
         }
@@ -380,6 +382,13 @@ static bpmr::TransitionOutcome BpmRunBlockTransition(
     CCriticalBlock* pOuter = BlockPathGetOuterCsMainLock();
     pLocalCsMain->Unlock();
     if (pOuter) pOuter->Unlock();
+    // core DEADLOCK-01: an outer caller (RPC path, MinerThread or a test
+    // harness) may hold cs_main deeper than the two scopes known here. Releasing
+    // only those two leaves cs_main held by this thread; the executor worker
+    // then blocks on cs_main in BpmCommitCallback while this thread waits in
+    // SubmitAndWait -> permanent deadlock (stack dump 2026-12-09). Release every
+    // remaining level and restore the same count after the transition.
+    const int nCsMainExtraLevels = ReleaseAllLockLevels(cs_main, "cs_main", __FILE__, __LINE__);
     BpmFailpointPause("FP_BPM_BEFORE_COMMIT");
     bpmr::TransitionResult tr;
     const bool fExecuted = pExec->SubmitAndWait(req, nTimeoutMs, &tr);
@@ -390,6 +399,7 @@ static bpmr::TransitionOutcome BpmRunBlockTransition(
         // cs_main released, so the inline path can take the transition mutex.
         oc = pExec->RunInline(req, &tr);
     }
+    AcquireLockLevels(cs_main, nCsMainExtraLevels, "cs_main", __FILE__, __LINE__);
     if (pOuter) pOuter->Lock();
     pLocalCsMain->Lock();
     fReleaseWindow.store(false);
