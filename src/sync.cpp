@@ -346,6 +346,31 @@ void LeaveCritical()
     pop_lock();
 }
 
+std::string LocksHeld()
+{
+    std::string result;
+    BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)&i, LockStackRef())
+        result += i.second.ToString() + std::string("\n");
+    return result;
+}
+
+void AssertLockHeldInternal(const char *pszName, const char* pszFile, int nLine, void *cs)
+{
+    BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)&i, LockStackRef())
+        if (i.first == cs) return;
+
+    printf("Assertion failed: lock %s not held in %s:%i; locks held:\n%s\n",
+            pszName, pszFile, nLine, LocksHeld().c_str());
+    fprintf(stderr, "Assertion failed: lock %s not held in %s:%i; locks held:\n%s",
+            pszName, pszFile, nLine, LocksHeld().c_str());
+    abort();
+}
+
+#endif /* DEBUG_LOCKORDER */
+
+// core: lock-level accounting is needed by CMutexLock in EVERY build (the
+// BPM release window uses it), so it lives outside the DEBUG_LOCKORDER block.
+// The EnterCritical/LeaveCritical calls inside it are no-ops without the macro.
 namespace {
 struct LockLevelSlot
 {
@@ -423,24 +448,3 @@ void AcquireLockLevels(CCriticalSection& cs, int nLevels, const char* pszName, c
     }
 }
 
-std::string LocksHeld()
-{
-    std::string result;
-    BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)&i, LockStackRef())
-        result += i.second.ToString() + std::string("\n");
-    return result;
-}
-
-void AssertLockHeldInternal(const char *pszName, const char* pszFile, int nLine, void *cs)
-{
-    BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)&i, LockStackRef())
-        if (i.first == cs) return;
-
-    printf("Assertion failed: lock %s not held in %s:%i; locks held:\n%s\n",
-            pszName, pszFile, nLine, LocksHeld().c_str());
-    fprintf(stderr, "Assertion failed: lock %s not held in %s:%i; locks held:\n%s",
-            pszName, pszFile, nLine, LocksHeld().c_str());
-    abort();
-}
-
-#endif /* DEBUG_LOCKORDER */
