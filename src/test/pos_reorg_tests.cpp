@@ -80,12 +80,14 @@ static bool MinePoW(CBlockIndex* prev, unsigned int tag, CBlockIndex** out)
         const uint256 h = b->GetHash();
         ok = b->CheckBlock(true, true, true) && ProcessBlock(NULL, b);
         if (ok) *out = mapBlockIndex[h];
-    }
-    if (ok)
-    {
         // The accept path does not notify the wallet; staking needs the coinbase
         // in the wallet (SelectCoinsForStaking works off wallet txns).
-        pwalletMain->AddToWalletIfInvolvingMe(b->vtx[0], b, true);
+        // core defect: AddToWalletIfInvolvingMe reaches
+        // CMerkleTx::SetMerkleBranch(), which asserts cs_main. Calling it outside
+        // the lock was a fixture contract violation that only became reachable
+        // once the BPM transition stopped deadlocking.
+        if (ok)
+            pwalletMain->AddToWalletIfInvolvingMe(b->vtx[0], b, true);
     }
     delete b;
     return ok && *out != NULL;
@@ -119,6 +121,10 @@ static bool BuildPoSBlock(CBlockIndex* pindexPrev, CBlock** out, std::string* er
     CBlockIndex* stakeIdx = pindexPrev;
     while (stakeIdx != NULL && stakeIdx->nHeight > 1) stakeIdx = stakeIdx->pprev;
     if (stakeIdx == NULL || stakeIdx->nHeight != 1) { *err = "no matured stake source block"; return false; }
+    // core defect: CreateNewBlock and the stake-kernel modifier
+    // resolver (kernel.cpp) both assert cs_main; the fixture called them without
+    // the lock, which was unreachable while the BPM transition deadlocked.
+    LOCK(cs_main);
     CBlock stakeBlk;
     if (!stakeBlk.ReadFromDisk(stakeIdx)) { *err = "cannot read the stake source block"; return false; }
     if (stakeBlk.vtx.empty()) { *err = "stake source block has no transactions"; return false; }

@@ -339,6 +339,41 @@ static void BpmEnsureDurableTipBound(BlockIndexAuthoritativeLive* pLive)
     fflush(stdout);
 }
 
+// core §3: RAII for the cs_main release window. Every path that drops cs_main
+// around a BPM transition must restore exactly the same recursion levels, even if
+// the executor throws (allocation failure or a future code change). The destructor
+// re-locks on the same thread, so callers see an unchanged depth; a forgotten
+// restore would otherwise leave the node running without cs_main.
+class BpmCsMainReleaseScope
+{
+public:
+    BpmCsMainReleaseScope(CCriticalBlock* pLocal, CCriticalBlock* pOuter)
+        : pLocal_(pLocal), pOuter_(pOuter), nExtra_(0), fReleased_(false)
+    {
+        if (pOuter_) pOuter_->Unlock();
+        pLocal_->Unlock();
+        nExtra_ = ReleaseAllLockLevels(cs_main, "cs_main", __FILE__, __LINE__);
+        fReleased_ = true;
+    }
+    ~BpmCsMainReleaseScope() { Restore(); }
+    void Restore()
+    {
+        if (!fReleased_) return;
+        fReleased_ = false;
+        AcquireLockLevels(cs_main, nExtra_, "cs_main", __FILE__, __LINE__);
+        if (pOuter_) pOuter_->Lock();
+        pLocal_->Lock();
+    }
+
+private:
+    BpmCsMainReleaseScope(const BpmCsMainReleaseScope&);
+    BpmCsMainReleaseScope& operator=(const BpmCsMainReleaseScope&);
+    CCriticalBlock* pLocal_;
+    CCriticalBlock* pOuter_;
+    int nExtra_;
+    bool fReleased_;
+};
+
 // Runs one block transition through the single-writer executor. Releases cs_main
 // (both levels) around a bounded submit and re-acquires it after the result; on
 // timeout the SAME transition runs synchronously (fail-safe degradation).
@@ -351,6 +386,12 @@ static bpmr::TransitionOutcome BpmRunBlockTransition(
     static std::atomic<bool> fReleaseWindow(false);
     bool fExpected = false;
 
+    struct ReleaseWindowReset
+    {
+        std::atomic<bool>& flag;
+        ~ReleaseWindowReset() { flag.store(false); }
+    };
+
     if (!fReleaseWindow.compare_exchange_strong(fExpected, true))
     {
         // Another block-path thread already waits outside cs_main. Stacking a
@@ -362,14 +403,11 @@ static bpmr::TransitionOutcome BpmRunBlockTransition(
             const bpmr::TransitionOutcome oc =
                 pExec->TryRunInline(req, out, &fBusy);
             if (!fBusy) return oc;
-            CCriticalBlock* pOuter = BlockPathGetOuterCsMainLock();
-            pLocalCsMain->Unlock();
-            if (pOuter) pOuter->Unlock();
-            const int nExtra = ReleaseAllLockLevels(cs_main, "cs_main", __FILE__, __LINE__);
-            MilliSleep(2);
-            AcquireLockLevels(cs_main, nExtra, "cs_main", __FILE__, __LINE__);
-            if (pOuter) pOuter->Lock();
-            pLocalCsMain->Lock();
+            {
+                BpmCsMainReleaseScope release(pLocalCsMain,
+                                              BlockPathGetOuterCsMainLock());
+                MilliSleep(2);
+            }
         }
         if (out)
         {
@@ -379,30 +417,28 @@ static bpmr::TransitionOutcome BpmRunBlockTransition(
         return bpmr::TR_FAILED_COMMIT;
     }
 
-    CCriticalBlock* pOuter = BlockPathGetOuterCsMainLock();
-    pLocalCsMain->Unlock();
-    if (pOuter) pOuter->Unlock();
-    // core DEADLOCK-01: an outer caller (RPC path, MinerThread or a test
-    // harness) may hold cs_main deeper than the two scopes known here. Releasing
-    // only those two leaves cs_main held by this thread; the executor worker
-    // then blocks on cs_main in BpmCommitCallback while this thread waits in
-    // SubmitAndWait -> permanent deadlock (stack dump 2026-12-09). Release every
-    // remaining level and restore the same count after the transition.
-    const int nCsMainExtraLevels = ReleaseAllLockLevels(cs_main, "cs_main", __FILE__, __LINE__);
-    BpmFailpointPause("FP_BPM_BEFORE_COMMIT");
+    ReleaseWindowReset windowReset{fReleaseWindow};
     bpmr::TransitionResult tr;
-    const bool fExecuted = pExec->SubmitAndWait(req, nTimeoutMs, &tr);
-    bpmr::TransitionOutcome oc = tr.eOutcome;
-    if (!fExecuted)
+    bpmr::TransitionOutcome oc;
     {
-        // The worker never started it (abandoned): synchronous fallback with
-        // cs_main released, so the inline path can take the transition mutex.
-        oc = pExec->RunInline(req, &tr);
+        // core DEADLOCK-01: an outer caller (RPC path, MinerThread or a test
+        // harness) may hold cs_main deeper than the two scopes known here.
+        // Releasing only those two left cs_main held by this thread; the executor
+        // worker then blocked on cs_main in BpmCommitCallback while this thread
+        // waited in SubmitAndWait -> permanent deadlock (stack dump 2026-12-09).
+        // The scope releases every remaining level and restores the same count on
+        // every exit path, including an exception from the executor.
+        BpmCsMainReleaseScope release(pLocalCsMain, BlockPathGetOuterCsMainLock());
+        BpmFailpointPause("FP_BPM_BEFORE_COMMIT");
+        const bool fExecuted = pExec->SubmitAndWait(req, nTimeoutMs, &tr);
+        oc = tr.eOutcome;
+        if (!fExecuted)
+        {
+            // The worker never started it (abandoned): synchronous fallback with
+            // cs_main released, so the inline path can take the transition mutex.
+            oc = pExec->RunInline(req, &tr);
+        }
     }
-    AcquireLockLevels(cs_main, nCsMainExtraLevels, "cs_main", __FILE__, __LINE__);
-    if (pOuter) pOuter->Lock();
-    pLocalCsMain->Lock();
-    fReleaseWindow.store(false);
     if (out) *out = tr;
     return oc;
 }
