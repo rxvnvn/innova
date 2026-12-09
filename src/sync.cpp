@@ -239,9 +239,31 @@ private:
 
 typedef std::vector< std::pair<void*, CLockLocation> > LockStack;
 
-static boost::mutex dd_mutex;
-static std::map<std::pair<void*, void*>, LockStack> lockorders;
-static boost::thread_specific_ptr<LockStack> lockstack;
+// core D4: the lock-order bookkeeping must stay valid during STATIC
+// DESTRUCTION. These used to be namespace-scope statics; when a later global's
+// destructor took a LOCK (a retained BlockIndexV2Reader closing its own mutex at
+// exit), the diagnostics mutex could already be destroyed, pthread_mutex_lock
+// then returned EINVAL, boost threw lock_error and std::terminate aborted the
+// process after every assertion had already passed. Deliberately immortal: the
+// bookkeeping outlives every object it may observe. DEBUG_LOCKORDER builds only.
+static boost::mutex& DdMutex()
+{
+    static boost::mutex* p = new boost::mutex();
+    return *p;
+}
+static std::map<std::pair<void*, void*>, LockStack>& LockOrders()
+{
+    static std::map<std::pair<void*, void*>, LockStack>* p =
+        new std::map<std::pair<void*, void*>, LockStack>();
+    return *p;
+}
+static LockStack& LockStackRef()
+{
+    // Never destroyed: a per-thread stack freed at thread exit would make the
+    // final unlock of a static object dangle.
+    thread_local LockStack* p = new LockStack();
+    return *p;
+}
 
 
 static void potential_deadlock_detected(const std::pair<void*, void*>& mismatch, const LockStack& s1, const LockStack& s2)
@@ -265,22 +287,23 @@ static void potential_deadlock_detected(const std::pair<void*, void*>& mismatch,
 
 static void push_lock(void* c, const CLockLocation& locklocation, bool fTry)
 {
-    if (lockstack.get() == NULL)
-        lockstack.reset(new LockStack);
+    LockStack& lockstack = LockStackRef();
+    std::map<std::pair<void*, void*>, LockStack>& lockorders = LockOrders();
+    boost::mutex& dd_mutex = DdMutex();
 
     if (fDebug) printf("Locking: %s\n", locklocation.ToString().c_str());
     dd_mutex.lock();
 
-    (*lockstack).push_back(std::make_pair(c, locklocation));
+    lockstack.push_back(std::make_pair(c, locklocation));
 
     if (!fTry) {
-        BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)& i, (*lockstack)) {
+        BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)& i, lockstack) {
             if (i.first == c) break;
 
             std::pair<void*, void*> p1 = std::make_pair(i.first, c);
             if (lockorders.count(p1))
                 continue;
-            lockorders[p1] = (*lockstack);
+            lockorders[p1] = lockstack;
 
             std::pair<void*, void*> p2 = std::make_pair(c, i.first);
             if (lockorders.count(p2))
@@ -295,13 +318,21 @@ static void push_lock(void* c, const CLockLocation& locklocation, bool fTry)
 
 static void pop_lock()
 {
-    if (fDebug)
+    LockStack& lockstack = LockStackRef();
+    boost::mutex& dd_mutex = DdMutex();
+
+    if (fDebug && !lockstack.empty())
     {
-        const CLockLocation& locklocation = (*lockstack).rbegin()->second;
+        const CLockLocation& locklocation = lockstack.rbegin()->second;
         printf("Unlocked: %s\n", locklocation.ToString().c_str());
     }
     dd_mutex.lock();
-    (*lockstack).pop_back();
+    // An empty stack means the bookkeeping was already torn down (process exit
+    // ordering); recording it is enough, popping would be undefined behaviour.
+    if (!lockstack.empty())
+        lockstack.pop_back();
+    else
+        fprintf(stderr, "DEBUG_LOCKORDER: LeaveCritical with an empty lock stack\n");
     dd_mutex.unlock();
 }
 
@@ -395,14 +426,14 @@ void AcquireLockLevels(CCriticalSection& cs, int nLevels, const char* pszName, c
 std::string LocksHeld()
 {
     std::string result;
-    BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)&i, *lockstack)
+    BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)&i, LockStackRef())
         result += i.second.ToString() + std::string("\n");
     return result;
 }
 
 void AssertLockHeldInternal(const char *pszName, const char* pszFile, int nLine, void *cs)
 {
-    BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)&i, *lockstack)
+    BOOST_FOREACH(const PAIRTYPE(void*, CLockLocation)&i, LockStackRef())
         if (i.first == cs) return;
 
     printf("Assertion failed: lock %s not held in %s:%i; locks held:\n%s\n",
