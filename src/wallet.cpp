@@ -9,6 +9,8 @@
 //   cs_spvutxos is always acquired last when needed.
 
 #include "wallet.h"
+
+#include <atomic>
 #include "txlat.h"
 #include "walletdb.h"
 #include "chainstate/observe_hook.h"
@@ -4371,6 +4373,10 @@ bool CWallet::GetStakeWeight(const CKeyStore& keystore, uint64_t& nMinWeight, ui
     return true;
 }
 
+// core V2-COMPAT: coins skipped because their block time is unknown (legacy index
+// sparse under authoritative V2). Diagnostic only - never used for consensus decisions.
+static std::atomic<uint64_t> g_nStakeAgeUnresolved(0);
+
 bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int64_t nSearchInterval, int64_t nFees, CTransaction& txNew, CKey& key)
 {
     CBlockIndex* pindexPrev = pindexBest;
@@ -4451,6 +4457,17 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
                 if (mi != mapBlockIndex.end() && mi->second) {
                     if (mi->second->nTime + nStakeMinAge > txNew.nTime - nMaxStakeSearchInterval)
                         continue;
+                }
+                else
+                {
+                    // core V2-COMPAT: the coin's block is not in the legacy index. The
+                    // old code fell through and treated the coin as MATURE without any age
+                    // check (fail-open). Under authoritative V2 the legacy index is sparse by
+                    // design, so this path is reachable in normal operation. Fail closed: an
+                    // unknown-age coin is not a staking candidate; the kernel check below
+                    // must not be the only guard.
+                    ++g_nStakeAgeUnresolved;
+                    continue;
                 }
             }
         }
