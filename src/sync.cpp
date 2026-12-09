@@ -315,6 +315,83 @@ void LeaveCritical()
     pop_lock();
 }
 
+namespace {
+struct LockLevelSlot
+{
+    void* mutex;
+    int depth;
+};
+const int kMaxLockLevelSlots = 48;
+}
+static thread_local LockLevelSlot g_lockLevels[kMaxLockLevelSlots];
+static thread_local int g_nLockLevelSlots = 0;
+
+void SyncLockLevelAcquired(void* mutex)
+{
+    for (int i = 0; i < g_nLockLevelSlots; ++i)
+    {
+        if (g_lockLevels[i].mutex == mutex)
+        {
+            ++g_lockLevels[i].depth;
+            return;
+        }
+    }
+    if (g_nLockLevelSlots < kMaxLockLevelSlots)
+    {
+        g_lockLevels[g_nLockLevelSlots].mutex = mutex;
+        g_lockLevels[g_nLockLevelSlots].depth = 1;
+        ++g_nLockLevelSlots;
+    }
+}
+
+void SyncLockLevelReleased(void* mutex)
+{
+    for (int i = 0; i < g_nLockLevelSlots; ++i)
+    {
+        if (g_lockLevels[i].mutex != mutex)
+            continue;
+        if (--g_lockLevels[i].depth <= 0)
+        {
+            g_lockLevels[i] = g_lockLevels[g_nLockLevelSlots - 1];
+            --g_nLockLevelSlots;
+        }
+        return;
+    }
+}
+
+int SyncLockLevelsHeld(const void* mutex)
+{
+    for (int i = 0; i < g_nLockLevelSlots; ++i)
+    {
+        if (g_lockLevels[i].mutex == mutex)
+            return g_lockLevels[i].depth;
+    }
+    return 0;
+}
+
+int ReleaseAllLockLevels(CCriticalSection& cs, const char* pszName, const char* pszFile, int nLine)
+{
+    (void)pszName; (void)pszFile; (void)nLine;
+    int nLevels = SyncLockLevelsHeld(&cs);
+    for (int i = 0; i < nLevels; ++i)
+    {
+        cs.unlock();
+        SyncLockLevelReleased(&cs);
+        LeaveCritical();
+    }
+    return nLevels;
+}
+
+void AcquireLockLevels(CCriticalSection& cs, int nLevels, const char* pszName, const char* pszFile, int nLine)
+{
+    for (int i = 0; i < nLevels; ++i)
+    {
+        EnterCritical(pszName, pszFile, nLine, (void*)&cs);
+        cs.lock();
+        SyncLockLevelAcquired(&cs);
+    }
+}
+
 std::string LocksHeld()
 {
     std::string result;

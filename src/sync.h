@@ -109,6 +109,22 @@ std::vector<CSyncLockOwnerSnapshot> SyncLockOwnerSnapshots(const char*);
 bool SyncLockPhaseLog(const char*, const char*, int64_t);
 void SyncLockPhaseResetForTesting();
 
+/** Per-thread lock level accounting for the BPM block path (core DEADLOCK-01).
+ *  A recursive CCriticalSection can be held by the calling thread at a depth the
+ *  caller does not know (an outer LOCK(cs_main) in an RPC path, MinerThread or a
+ *  test harness on top of the block-path scopes). Releasing only the scopes known
+ *  locally leaves cs_main held, and the executor worker blocks on cs_main inside
+ *  the commit while this thread waits for that worker -> permanent deadlock.
+ *  CMutexLock records every lock/unlock here, so ReleaseAllLockLevels() can drop
+ *  exactly the levels held by this thread and AcquireLockLevels() restores them.
+ *  The accounting is diagnostic bookkeeping only: it never changes lock ordering
+ *  or ownership semantics. */
+void SyncLockLevelAcquired(void* mutex);
+void SyncLockLevelReleased(void* mutex);
+int SyncLockLevelsHeld(const void* mutex);
+int ReleaseAllLockLevels(CCriticalSection& cs, const char* pszName, const char* pszFile, int nLine);
+void AcquireLockLevels(CCriticalSection& cs, int nLevels, const char* pszName, const char* pszFile, int nLine);
+
 class CSyncLockPhase
 {
     const char* scope;
@@ -155,6 +171,7 @@ private:
             PrintLockContention(pszName, pszFile, nLine);
 #endif
         lock.lock();
+        SyncLockLevelAcquired((void*)lock.mutex());
         nOwnerToken = SyncLockOwnerAcquired((void*)lock.mutex(), pszName, pszFile, nLine);
 #ifdef DEBUG_LOCKCONTENTION
         }
@@ -166,7 +183,10 @@ private:
         EnterCritical(pszName, pszFile, nLine, (void*)(lock.mutex()), true);
         lock.try_lock();
         if (lock.owns_lock())
+        {
+            SyncLockLevelAcquired((void*)lock.mutex());
             nOwnerToken = SyncLockOwnerAcquired((void*)lock.mutex(), pszName, pszFile, nLine);
+        }
         if (!lock.owns_lock())
             LeaveCritical();
         return lock.owns_lock();
@@ -187,6 +207,7 @@ public:
     {
         if (lock.owns_lock())
         {
+            SyncLockLevelReleased((void*)lock.mutex());
             SyncLockOwnerReleased((void*)lock.mutex(), nOwnerToken);
             LeaveCritical();
         }
@@ -197,6 +218,7 @@ public:
         if (lock.owns_lock())
         {
             lock.unlock();
+            SyncLockLevelReleased((void*)lock.mutex());
             SyncLockOwnerReleased((void*)lock.mutex(), nOwnerToken);
             LeaveCritical();
         }
