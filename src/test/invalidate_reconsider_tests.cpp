@@ -204,6 +204,13 @@ BOOST_AUTO_TEST_SUITE(invalidate_reconsider_tests)
 // reconsidering the block restores eligibility without forcing an activation.
 BOOST_AUTO_TEST_CASE(inactive_side_chain_invalidation)
 {
+    // core defect: without an armed Store3A the BPM single writer
+    // fails closed at I4 (publish cannot be verified), the first ProcessBlock is
+    // refused, and every later check in this case (and the null pA1 cascade in the
+    // next case) fails for the wrong reason. The fixture arms the production
+    // authority pair and restores the previous observe state on exit.
+    atomictest::ArmedStoreFixture armedStore;
+    BOOST_REQUIRE_MESSAGE(armedStore.armed, armedStore.err);
     {
         // Build the fork.  P2 is the fork parent; A wins by trust (4 blocks), B is
     // a side chain (3 blocks).
@@ -260,7 +267,7 @@ BOOST_AUTO_TEST_CASE(active_chain_rollback_and_best_alternative)
 
 
     std::string strError;
-    BOOST_CHECK(InvalidateBlock(*pA1->phashBlock, strError));
+    BOOST_CHECK_MESSAGE(InvalidateBlock(*pA1->phashBlock, strError), strError);
     BOOST_CHECK_EQUAL(setInvalidBlockHash.count(*pA1->phashBlock), (size_t)1);
     BOOST_CHECK(IsBlockOperatorInvalid(pA4));
     // The best eligible alternative is now the B chain.
