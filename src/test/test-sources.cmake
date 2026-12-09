@@ -12,6 +12,7 @@ set(INNOVA_TEST_SOURCES
     "${CMAKE_SOURCE_DIR}/src/test/atomic_reorg_tests.cpp"
     "${CMAKE_SOURCE_DIR}/src/test/atomic_sigkill_tests.cpp"
     "${CMAKE_SOURCE_DIR}/src/test/pos_reorg_tests.cpp"
+    "${CMAKE_SOURCE_DIR}/src/test/createcoinstake_stakeage_tests.cpp"
     "${CMAKE_SOURCE_DIR}/src/test/atomicreorg_fixture.h"
     "${CMAKE_SOURCE_DIR}/src/test/blockacctrace_tests.cpp"
     "${CMAKE_SOURCE_DIR}/src/test/p2p_stall_watch_tests.cpp"

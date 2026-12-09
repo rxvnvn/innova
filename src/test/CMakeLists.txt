@@ -29,6 +29,7 @@ set(INNOVA_CTEST_SUITES
     atomic_reorg_tests
     atomic_sigkill_tests
     pos_reorg_tests
+    createcoinstake_stakeage_tests
     reorg_314_store_tests
     supply_invariant_tests
     startup_memory_invariants_tests

@@ -4373,9 +4373,57 @@ bool CWallet::GetStakeWeight(const CKeyStore& keystore, uint64_t& nMinWeight, ui
     return true;
 }
 
-// core V2-COMPAT: coins skipped because their block time is unknown (legacy index
-// sparse under authoritative V2). Diagnostic only - never used for consensus decisions.
+// core V2-COMPAT: coins skipped because their block time is unknown (no legacy
+// entry AND no authoritative answer). Diagnostic only - never used for decisions.
 static std::atomic<uint64_t> g_nStakeAgeUnresolved(0);
+// core V2-COMPAT: age resolved through the authoritative (V2) contract because the
+// legacy index is sparse. Diagnostic only.
+static std::atomic<uint64_t> g_nStakeAgeResolvedByAuthority(0);
+
+StakeAgeDiagnostics GetStakeAgeDiagnostics()
+{
+    StakeAgeDiagnostics d;
+    d.resolved_by_authority = g_nStakeAgeResolvedByAuthority.load();
+    d.unresolved = g_nStakeAgeUnresolved.load();
+    return d;
+}
+
+// core V2-COMPAT: the block time of a staking coin's source block.
+//
+// Under BY_VALUE_AUTHORITATIVE the legacy mapBlockIndex is sparse BY DESIGN, so the
+// absence of a historical block there is a normal property of authoritative V2, not
+// an absence of authoritative data. The legacy entry is the cheap first answer; when
+// it is missing the authoritative contract (same one the staking/kernel paths use:
+// GetStakingSourceAuthority -> ColdHotSeamNavigator) provides nTime by value.
+//
+// Returns false ONLY when neither source can answer - that is the single condition
+// under which the caller may fail closed.
+bool ResolveStakeSourceBlockTime(const uint256& hashBlock, int64_t* outTime)
+{
+    if (outTime)
+        *outTime = 0;
+    if (!outTime || hashBlock == uint256(0))
+        return false;
+    AssertLockHeld(cs_main);
+
+    std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashBlock);
+    if (mi != mapBlockIndex.end() && mi->second)
+    {
+        *outTime = (int64_t)mi->second->nTime;
+        return true;
+    }
+
+    ColdHotSeamSnapshot snap;
+    std::string err;
+    if (GetStakingSourceAuthority(hashBlock, &snap, &err) == COLD_HOT_SEAM_OK)
+    {
+        *outTime = (int64_t)snap.snapshot.nTime;
+        ++g_nStakeAgeResolvedByAuthority;
+        return true;
+    }
+    ++g_nStakeAgeUnresolved;
+    return false;
+}
 
 bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int64_t nSearchInterval, int64_t nFees, CTransaction& txNew, CKey& key)
 {
@@ -4453,22 +4501,16 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
         {
             LOCK(cs_main);
             if (pcoin.first->hashBlock != 0) {
-                map<uint256, CBlockIndex*>::iterator mi = mapBlockIndex.find(pcoin.first->hashBlock);
-                if (mi != mapBlockIndex.end() && mi->second) {
-                    if (mi->second->nTime + nStakeMinAge > txNew.nTime - nMaxStakeSearchInterval)
-                        continue;
-                }
-                else
-                {
-                    // core V2-COMPAT: the coin's block is not in the legacy index. The
-                    // old code fell through and treated the coin as MATURE without any age
-                    // check (fail-open). Under authoritative V2 the legacy index is sparse by
-                    // design, so this path is reachable in normal operation. Fail closed: an
-                    // unknown-age coin is not a staking candidate; the kernel check below
-                    // must not be the only guard.
-                    ++g_nStakeAgeUnresolved;
+                // core V2-COMPAT: the coin's block time comes from the legacy index
+                // when it is resident, otherwise from the authoritative V2 contract.
+                // Absence of a legacy entry is normal under authoritative V2 and is NOT
+                // an absence of authoritative data; only a coin whose time no source can
+                // supply is skipped (fail closed).
+                int64_t nSourceTime = 0;
+                if (!ResolveStakeSourceBlockTime(pcoin.first->hashBlock, &nSourceTime))
                     continue;
-                }
+                if (nSourceTime + nStakeMinAge > txNew.nTime - nMaxStakeSearchInterval)
+                    continue;
             }
         }
 

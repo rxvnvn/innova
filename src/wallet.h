@@ -31,6 +31,21 @@ ColdHotSeamResult GetStakingSourceAuthority(const uint256& hashBlock,
 ColdHotSeamResult GetStakingSourceDiskPositionR(const CWallet& wallet,
     const uint256& hashBlock, unsigned int* nFileOut,
     unsigned int* nBlockPosOut, bool* availableOut);
+
+// core V2-COMPAT: block time of a staking coin's source block.
+// Caller holds cs_main. Legacy mapBlockIndex is the cheap first answer; when the
+// block is not resident there (normal under BY_VALUE_AUTHORITATIVE) the time is
+// resolved through GetStakingSourceAuthority (V2 by value). Returns false ONLY
+// when neither source can answer - the single condition for failing closed.
+bool ResolveStakeSourceBlockTime(const uint256& hashBlock, int64_t* outTime);
+
+// core V2-COMPAT diagnostics (observability only, never a decision input).
+struct StakeAgeDiagnostics
+{
+    uint64_t resolved_by_authority;
+    uint64_t unresolved;
+};
+StakeAgeDiagnostics GetStakeAgeDiagnostics();
 #include "key.h"
 #include "silentpayments.h"
 #include "keystore.h"
