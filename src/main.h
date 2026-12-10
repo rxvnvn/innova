@@ -615,6 +615,13 @@ bool SetProofOfStakeLimitForTesting(const CBigNum& limit);
 CBigNum GetProofOfStakeLimitForTesting();
 bool MainFailpointHitForTesting(const std::string& name);
 bool MainFailpointArmedForTesting(const std::string& name);
+// core (§4, atomic_reorg fixture): a STICKY failpoint models a DETERMINISTIC
+// V-phase failure — the production path retries a refused transition inline
+// (fail-safe degradation), so a one-shot injector cannot represent "the V-phase
+// fails" and silently stops testing the abort. Sticky hits are counted and never
+// consumed; both are test-only and inert unless explicitly armed.
+void MainFailpointSetStickyForTesting(const std::string& name, bool sticky);
+uint64_t MainFailpointHitCountForTesting(const std::string& name);
 
 // V2-R3 (ROUND-2 P1): authoritative chain switch on behalf of the
 // synchronized checkpoint (LEGACY PARITY). See main.cpp for the full

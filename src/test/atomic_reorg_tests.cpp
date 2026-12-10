@@ -173,6 +173,39 @@ static bool DeliverWithReorgFailpoint(CBlock* pblock, uint256* outHash, const ch
     return ok;
 }
 
+// Deliver a branch block under a STICKY reorg-boundary failpoint: the failure is
+// DETERMINISTIC (every attempt through the V->C boundary aborts), which is what
+// invariant 2 actually claims. The production path legitimately retries a refused
+// transition inline (fail-safe degradation), so a one-shot injector would let the
+// retry commit and the case would test the retry, not the abort. The boundary is
+// detected through the hit counter, not through consumption.
+static bool DeliverWithStickyReorgFailpoint(CBlock* pblock, uint256* outHash,
+                                            const char* fp, bool* tripped)
+{
+    *tripped = false;
+    *outHash = pblock->GetHash();
+    const uint64_t hitsBefore = MainFailpointHitCountForTesting(fp);
+    MainFailpointSetForTesting(fp, true);
+    MainFailpointSetStickyForTesting(fp, true);
+    bool ok = false;
+    {
+        LOCK(cs_main);
+        ok = pblock->CheckBlock(true, true, true) && ProcessBlock(NULL, pblock);
+    }
+    const bool fHit = MainFailpointHitCountForTesting(fp) > hitsBefore;
+    MainFailpointSetStickyForTesting(fp, false);
+    MainFailpointSetForTesting(fp, false);
+    if (ok)
+        return true;
+    if (fHit)
+    {
+        // The V->C boundary was reached and aborted: the delivery is over.
+        *tripped = true;
+        return false;
+    }
+    return false;
+}
+
 static uint64_t RssKb()
 {
     std::ifstream f("/proc/self/status");
@@ -194,7 +227,16 @@ static bool FourHeightsAgree(std::string* why)
         GetAuthoritativeLiveAuthority() ? GetAuthoritativeLiveAuthority()->TipAuthority() : NULL;
     if (tipAuth == NULL) { if (why) *why = "no tip authority"; return false; }
     int mgrHeight = -1; std::string merr;
-    if (GetBlockIndexManager().ActiveTipHeight(&mgrHeight, &merr) != BLOCK_INDEX_MANAGER_OK)
+    BlockIndexManagerStatus mgrRes = BLOCK_INDEX_MANAGER_NOT_OPEN;
+    {
+        // core TEST-FIXTURE: ActiveTipHeight resolves through the authoritative
+        // navigator, which asserts cs_main (cold_hot_seam.cpp). Lock ONLY this call:
+        // holding cs_main across the store barrier flush below inverts the
+        // navigator/store lock order and deadlocks the fixture.
+        LOCK(cs_main);
+        mgrRes = GetBlockIndexManager().ActiveTipHeight(&mgrHeight, &merr);
+    }
+    if (mgrRes != BLOCK_INDEX_MANAGER_OK)
     { if (why) *why = "getblockcount/manager tip unavailable: " + merr; return false; }
     // In the immutable-base window there is no logical tip yet: the authoritative
     // identity is the BASE tip (same rule the extension decision uses).
@@ -519,7 +561,7 @@ BOOST_AUTO_TEST_CASE(atomic_reorg_v_before_c_aborts_clean)
     {
         CBlock* b = MakeCoinbaseBlock(curB, 0x6100u + (unsigned)i);
         uint256 h; bool tripped = false;
-        const bool ok = DeliverWithReorgFailpoint(b, &h, "FP_REORG_BEFORE_C", &tripped);
+        const bool ok = DeliverWithStickyReorgFailpoint(b, &h, "FP_REORG_BEFORE_C", &tripped);
         delete b;
         if (tripped) { aborted = true; break; }
         BOOST_REQUIRE_MESSAGE(ok, "side deliver failed at B block " << i);
