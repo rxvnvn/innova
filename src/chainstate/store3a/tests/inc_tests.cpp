@@ -26,9 +26,13 @@ static int g_pass=0,g_fail=0; static std::vector<std::string> g_failmsg; static 
 #define CHECK(c,m) do{ if(c) g_pass++; else { g_fail++; g_failmsg.push_back(g_cur+": "+(m)); } }while(0)
 static long readVmHWM();
 
+// Create a directory and every missing parent. Returns true when the final
+// component exists afterwards, so callers can keep the plain mkdir() result
+// contract.
+static bool mkpath(const std::string& path){ std::string cur; for(size_t i=0;i<path.size();++i){ cur+=path[i]; if(path[i]=='/'||i+1==path.size()){ if(cur!="/"&&!cur.empty()) mkdir(cur.c_str(),0755); } } struct stat st; return stat(path.c_str(),&st)==0 && S_ISDIR(st.st_mode); }
 static std::string baseDir(){ const char* o=getenv("STORE3A_BASE"); if(o&&*o){ std::string s=o; if(s[s.size()-1]!='/') s+="/"; return s; } return "/tmp/innova/chainstate-3a-runtime/"; }
 static std::string rmTree(const std::string& d){ std::string c="rm -rf '"+d+"'"; int r=system(c.c_str()); (void)r; return d; }
-static std::string freshDir(const std::string& name){ std::string b=baseDir(); std::string d=b+name; rmTree(d); mkdir(b.c_str(),0755); mkdir(d.c_str(),0755); return d; }
+static std::string freshDir(const std::string& name){ std::string b=baseDir(); std::string d=b+name; rmTree(d); mkpath(b); mkdir(d.c_str(),0755); return d; }
 static long fileSize(const std::string& p){ struct stat st; return stat(p.c_str(),&st)==0?(long)st.st_size:-1; }
 static bool writeJunk(const std::string& p,const char* j){ FILE*f=fopen(p.c_str(),"wb"); if(!f)return false; size_t n=strlen(j); bool ok=fwrite(j,1,n,f)==n; fclose(f); return ok; }
 static bool flipByte(const std::string& p,long off){ FILE*f=fopen(p.c_str(),"r+b"); if(!f)return false; if(fseek(f,off,SEEK_SET)!=0){fclose(f);return false;} int c=fgetc(f); if(c==EOF){fclose(f);return false;} fseek(f,off,SEEK_SET); fputc(c^0xFF,f); fclose(f); return true; }

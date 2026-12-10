@@ -13,7 +13,7 @@
 // hash, and delivered through the production ProcessBlock/AcceptBlock path.
 //
 // Measurement + assertions are written to a JSON artifact under
-// /tmp/innova//tmp/innova-reports
+// the runtime artifact directory (/tmp/innova-reports by default)
 #include <boost/test/unit_test.hpp>
 
 #include "main.h"
@@ -54,12 +54,23 @@ static std::string ArtifactDir()
     return std::string("/tmp/innova-reports/reorg-314-reproduction/artifacts");
 }
 
+// Create a directory and every missing parent, then the leaf.
+static void MkPath(const std::string& path)
+{
+    for (size_t i = 1; i <= path.size(); ++i)
+        if (i == path.size() || path[i] == '/')
+            mkdir(path.substr(0, i).c_str(), 0775);
+}
+
 static void EnsureArtifactDir()
 {
     const std::string dir = ArtifactDir();
-    // Create the leaf only: do not manufacture parent directories of a
-    // caller-supplied absolute path.
-    mkdir(dir.c_str(), 0775);
+    // The default location lives under a runtime root this process may be the
+    // first to create; a caller-supplied RX_ARTIFACT_DIR is created leaf-only.
+    if (getenv("RX_ARTIFACT_DIR") == NULL || getenv("RX_ARTIFACT_DIR")[0] == '\0')
+        MkPath(dir);
+    else
+        mkdir(dir.c_str(), 0775);
 }
 
 static int64_t NowMs()

@@ -28,7 +28,7 @@
 //
 // Provenance of the table (2026-11-08 pass):
 //   tool  : bi-supply-audit v2 (read-only, block-data replay)
-//   report: moneysupply-regression-20261108 (this pass, /tmp/innova//tmp/innova-reports)
+//   report: moneysupply-regression-20261108 (this pass, /tmp/innova-reports)
 //   rows  : bi-supply-audit.rows.csv (52,607 active heights, 0 unresolved
 //           prevouts, pre-fork recurrence validated on 36,552 heights)
 //   Each entry is bound to BOTH the height AND the canonical block hash, so a

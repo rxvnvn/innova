@@ -45,11 +45,21 @@ static std::string rmTree(const std::string& d) {
     if (system(cmd.c_str()) != 0) { /* ignore */ }
     return d;
 }
+// Create a directory and every missing parent, then the leaf.
+static void mkpath(const std::string& path) {
+    std::string cur;
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur += path[i];
+        if (path[i] == '/' || i + 1 == path.size()) {
+            if (!cur.empty() && cur != "/") mkdir(cur.c_str(), 0755);
+        }
+    }
+}
 static std::string freshDir(const std::string& name) {
     std::string base = "/tmp/innova/chainstate-slice-runtime/";
     std::string d = base + name;
     rmTree(d);
-    mkdir(base.c_str(), 0755);
+    mkpath(base);
     mkdir(d.c_str(), 0755);
     return d;
 }
