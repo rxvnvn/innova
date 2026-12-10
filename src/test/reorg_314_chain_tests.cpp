@@ -281,6 +281,11 @@ BOOST_AUTO_TEST_CASE(mode_params_legacy_path_and_mainnet_inertness)
 // so the deep-reorg case below is explicit about what was exercised.
 BOOST_AUTO_TEST_CASE(side_branch_delivery_path_probe)
 {
+    // core defect: the probe must run on the production authority
+    // pair; without the armed V2 + Store3A the accept path fails closed at I4 and
+    // the probe reports "main block rejected" for the wrong reason.
+    atomictest::ArmedStoreFixture armedStore;
+    BOOST_REQUIRE_MESSAGE(armedStore.armed, "atomic authority pair: " << armedStore.err);
     BOOST_REQUIRE(pindexBest != NULL);
     CBlockIndex* pBase = pindexBest;
 

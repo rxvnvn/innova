@@ -63,8 +63,16 @@ BOOST_AUTO_TEST_CASE(check_only_accept_does_not_add_to_mempool)
     const size_t mempoolBefore = mempool.size();
 
     bool fMissingInputs = false;
-    const bool accepted = tx.AcceptToMemoryPool(/*fCheckInputs=*/true, &fMissingInputs,
-                                               /*fOnlyCheckWithoutAdding=*/true);
+    // core TEST-FIXTURE (lock contract): CTxMemPool::accept asserts cs_main
+    // (main.cpp:4087). Production submits transactions from paths that hold it; the
+    // qt semantics case must do the same instead of relying on Release compiling the
+    // assertion out.
+    bool accepted = false;
+    {
+        LOCK(cs_main);
+        accepted = tx.AcceptToMemoryPool(/*fCheckInputs=*/true, &fMissingInputs,
+                                         /*fOnlyCheckWithoutAdding=*/true);
+    }
 
     BOOST_CHECK_MESSAGE(!accepted, "a transaction with an unknown prevout cannot be accepted");
     BOOST_CHECK_MESSAGE(mempool.size() == mempoolBefore,

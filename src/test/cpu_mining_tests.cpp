@@ -10,6 +10,7 @@
 #include "blockindex_shadow_startup.h"
 #include "blockindex_manager.h"
 #include "test/blockindex_test_generation.h"
+#include "test/atomicreorg_fixture.h"   // core: the production accept path needs the armed authority pair
 #include <boost/filesystem.hpp>
 
 namespace fs = boost::filesystem;
@@ -246,6 +247,10 @@ BOOST_AUTO_TEST_CASE(work_identity_detects_same_height_reorg_and_frontier_tip_ch
 BOOST_AUTO_TEST_CASE(rpc_reports_actual_stopped_state)
 {
     json_spirit::Array params;
+    // core TEST-FIXTURE (lock contract): the RPC handlers reach the authoritative
+    // navigator, which asserts cs_main (cold_hot_seam.cpp). RPC dispatch holds it in
+    // production; this direct call must hold it too.
+    LOCK(cs_main);
     BOOST_CHECK(!getgenerate(params, false).get_bool());
 
     json_spirit::Object info = getmininginfo(params, false).get_obj();
@@ -392,6 +397,14 @@ int NBCountByProofType(const BlockIndexGenerationSource& src, bool fProofOfStake
 // The template difficulty resolver must return the AUTHORITATIVE required bits.
 BOOST_AUTO_TEST_CASE(template_nbits_uses_authoritative_resolver_on_sparse_hot_parent)
 {
+    // core defect: this case mines through the PRODUCTION
+    // acceptance path (ProcessBlock -> AddToBlockIndex), which under authoritative
+    // startup requires the armed V2 + Store3A pair and fails closed at I4 without
+    // it ("fixture block not accepted by ProcessBlock"). Arm the pair exactly like
+    // atomic_reorg / pos_reorg / invalidate_reconsider do; the fixture restores the
+    // previous observe state on exit.
+    atomictest::ArmedStoreFixture armedStore;
+    BOOST_REQUIRE_MESSAGE(armedStore.armed, "atomic authority pair: " << armedStore.err);
     const std::map<uint256, CBlockIndex*> savedMapBlockIndex = mapBlockIndex;
     const std::map<uint256, CandidateTipRecord> savedCandidateTips = mapCandidateTips;
     const std::set<std::pair<COutPoint, unsigned int> > savedStakeSeen = setStakeSeen;
@@ -443,7 +456,15 @@ BOOST_AUTO_TEST_CASE(template_nbits_uses_authoritative_resolver_on_sparse_hot_pa
     // The global fixture already opened the shared authority; this case opens an
     // ISOLATED one, so the process authority is reset first (test-only seam).
     ResetBlockIndexAuthoritativeStartupForTest();
-    BOOST_REQUIRE_MESSAGE(InitBlockIndexAuthoritative(root.string(), &error), error);
+    {
+        // core TEST-FIXTURE (lock contract): InitBlockIndexAuthoritative resolves
+        // the durable snapshot through ColdHotSeamNavigator::ResolveLogicalR, which
+        // asserts cs_main (cold_hot_seam.cpp). Production calls it from init under
+        // cs_main; the fixture must do the same instead of relying on the assertion
+        // being compiled out in Release.
+        LOCK(cs_main);
+        BOOST_REQUIRE_MESSAGE(InitBlockIndexAuthoritative(root.string(), &error), error);
+    }
     BOOST_REQUIRE(g_fAuthoritativeStartup);
     BOOST_REQUIRE(GetAuthoritativeLiveAuthority() != NULL);
 
@@ -459,7 +480,14 @@ BOOST_AUTO_TEST_CASE(template_nbits_uses_authoritative_resolver_on_sparse_hot_pa
     // (1) the fixture really requires a NON-limit target
     unsigned int acceptBits = 0;
     std::string rerr;
-    BOOST_REQUIRE_MESSAGE(ResolveNextTargetRequiredByValue(tipHash, false, &acceptBits, &rerr), rerr);
+    {
+        // core TEST-FIXTURE (lock contract): ResolveNextTargetRequiredByValue ->
+        // BlockIndexManager::LookupByHashForDifficulty -> ColdHotSeamNavigator::
+        // ResolveLogicalR asserts cs_main (cold_hot_seam.cpp). Production reaches it
+        // from accept/mining paths that hold cs_main; the fixture must do the same.
+        LOCK(cs_main);
+        BOOST_REQUIRE_MESSAGE(ResolveNextTargetRequiredByValue(tipHash, false, &acceptBits, &rerr), rerr);
+    }
     BOOST_CHECK_MESSAGE(acceptBits != bnProofOfWorkLimit.GetCompact(),
         "fixture must require a non-limit target: got 0x" << std::hex << acceptBits);
     BOOST_CHECK_MESSAGE(acceptBits != NB_LIVE_LIMIT_LITERAL,
@@ -468,8 +496,11 @@ BOOST_AUTO_TEST_CASE(template_nbits_uses_authoritative_resolver_on_sparse_hot_pa
 
     // (2) the PRODUCTION template resolver must agree with the accept side
     unsigned int tplBits = 0;
-    BOOST_REQUIRE_MESSAGE(ResolveTemplateNextTargetForTest(&sparse, false, &tplBits),
-        "authoritative template resolution must succeed");
+    {
+        LOCK(cs_main);   // core TEST-FIXTURE: same navigator contract as above
+        BOOST_REQUIRE_MESSAGE(ResolveTemplateNextTargetForTest(&sparse, false, &tplBits),
+            "authoritative template resolution must succeed");
+    }
     BOOST_CHECK_MESSAGE(tplBits == acceptBits,
         "template nBits (0x" << std::hex << tplBits << ") must equal the accept-side required bits (0x"
         << acceptBits << ") or AcceptBlock rejects with incorrect-bits");
@@ -501,7 +532,11 @@ BOOST_AUTO_TEST_CASE(legacy_pointer_path_yields_pow_limit_on_sparse_hot_parent)
     sparse.pprev = NULL;          // sparse-hot resident parent
     sparse.nHeight = 12;
     sparse.nBits = NB_POW_BITS;   // even a harder ancestor cannot help the pointer walk
-    const unsigned int legacyBits = GetNextTargetRequired(&sparse, false);
+    unsigned int legacyBits = 0;
+    {
+        LOCK(cs_main);   // core TEST-FIXTURE: same navigator contract as above
+        legacyBits = GetNextTargetRequired(&sparse, false);
+    }
     BOOST_CHECK_MESSAGE(legacyBits == bnProofOfWorkLimit.GetCompact(),
         "legacy walk on a pprev==NULL parent must collapse to the pow limit: got 0x"
         << std::hex << legacyBits);

@@ -78,6 +78,25 @@ TipBindResult TransitionExecutor::TryInitDurableTip(uint64_t nHeight, uint64_t n
     return TB_BOUND;
 }
 
+bool TransitionExecutor::AlignDurableTipTo(uint64_t nHeight, uint64_t nId)
+{
+    std::lock_guard<std::mutex> tipLock(csTip_);
+    if (fStop_)
+        return false;                       // the single-writer contract (A): nothing may be bound after shutdown
+    if (!fTipInitialized_.load())
+        return false;                       // first bind belongs to the caller's own contract
+    if (nDurableTipHeight_.load() == nHeight && nDurableTipId_.load() == nId)
+        return false;                       // already aligned
+    // The authority's logical tip is the durable tip by definition; the mirror is a
+    // cache of it. A same-height different-id divergence (the fail-stop C phase
+    // committed a different block at that height) and a lower tip (the fail-safe
+    // fallback reorg moved the branch down) are both real, both must be corrected,
+    // and both are logged by the caller.
+    nDurableTipHeight_.store(nHeight);
+    nDurableTipId_.store(nId);
+    return true;
+}
+
 bool TransitionExecutor::TrySubmit(const TransitionRequest& reqIn)
 {
     TransitionRequest req = reqIn;

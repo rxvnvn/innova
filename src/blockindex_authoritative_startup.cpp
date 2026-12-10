@@ -241,6 +241,15 @@ static void StartupIoMark(const char* tag)
 
 bool InitBlockIndexAuthoritative(const std::string& v2Root, std::string* error)
 {
+    // core (defect defect): the startup resolve reads the
+    // durable snapshot through ColdHotSeamNavigator::ResolveLogicalR, which asserts
+    // cs_main (cold_hot_seam.cpp). No caller holds it — init.cpp calls this entry
+    // point outside any cs_main scope, and so do the diagnostic modes and the test
+    // harnesses — so the contract must be established HERE, once, instead of trusting
+    // a diagnostic assertion that Release compiles out. cs_main is recursive, so a
+    // caller that already holds it is unaffected; startup is single-threaded, so the
+    // acquisition cannot block on another thread.
+    LOCK(cs_main);
     // PHASE4: this entry point deliberately bypasses legacy LoadBlockIndex(), so
     // the mode-dependent chain parameters (regtest/testnet PoW limit, stake age,
     // coinbase maturity, target spacing) must be applied here as well. Without

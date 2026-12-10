@@ -85,7 +85,7 @@ struct FrontierTestFixture
     // fake CBlockIndex objects, ReadFromDisk would fail).
     void rebuild_tips_with_data()
     {
-        RebuildCandidateTips();
+        { LOCK(cs_main); RebuildCandidateTips(); }
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1;
         for (auto& entry : mapCandidateTips)
@@ -111,7 +111,7 @@ BOOST_FIXTURE_TEST_CASE(active_chain_only, FrontierTestFixture)
     mapBlockIndex[h2] = p2;
     set_best(p2);
 
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1;
     BOOST_CHECK_EQUAL(mapCandidateTips.size(), (size_t)1); // only p2 is a tip
@@ -150,7 +150,7 @@ BOOST_FIXTURE_TEST_CASE(one_side_tip_lower, FrontierTestFixture)
     // Run legacy full-scan semantic inline
     // Legacy: leaves = {p3, pa}. pa has trust=6 <= nBestChainTrust=8 → skip.
     // Only p3 eligible.
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1;
     BOOST_CHECK_EQUAL(mapCandidateTips.size(), (size_t)2); // p3, pa
@@ -185,7 +185,7 @@ BOOST_FIXTURE_TEST_CASE(higher_trust_side_tip, FrontierTestFixture)
     set_best(p3);
     // nBestChainTrust = 8. pa has trust 10 > 8 → eligible.
 
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1;
     CBlockIndex* frontier = EvaluateCandidateFrontier();
@@ -218,7 +218,7 @@ BOOST_FIXTURE_TEST_CASE(equal_trust_tips, FrontierTestFixture)
     // nBestChainTrust = 4. All side tips have trust 4 which is <= 4 → excluded.
     // Only p1 has trust 4 and is on best chain (is pindexBest) → frontier returns pindexBest as default.
 
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1;
     CBlockIndex* frontier = EvaluateCandidateFrontier();
@@ -250,7 +250,7 @@ BOOST_FIXTURE_TEST_CASE(invalid_tip_excluded, FrontierTestFixture)
     // Invalidate 'a' itself
     setInvalidBlockHash.insert(ha);
 
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1;
     CBlockIndex* frontier = EvaluateCandidateFrontier();
@@ -282,7 +282,7 @@ BOOST_FIXTURE_TEST_CASE(invalid_ancestor_excluded, FrontierTestFixture)
 
     setInvalidBlockHash.insert(ha); // invalidate the ancestor
 
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1; // leaves = {p1, pb}
     CBlockIndex* frontier = EvaluateCandidateFrontier();
@@ -311,13 +311,13 @@ BOOST_FIXTURE_TEST_CASE(reconsidered_branch, FrontierTestFixture)
 
     // Invalidate, then reconsider
     setInvalidBlockHash.insert(ha);
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1;
     BOOST_CHECK(EvaluateCandidateFrontier() == p1); // excluded
 
     setInvalidBlockHash.erase(ha);
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1;
     CBlockIndex* frontier = EvaluateCandidateFrontier();
@@ -346,7 +346,7 @@ BOOST_FIXTURE_TEST_CASE(missing_data_excluded, FrontierTestFixture)
 
     // Simulate missing data: set fHasData=0 in the tip record, and
     // ReadFromDisk will fail for a hash with no actual disk block.
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     // mapCandidateTips[ha].fHasData was set during rebuild based on actual
     // ReadFromDisk.  Since there's no real block data, it should be 0.
     // EvaluateCandidateFrontier re-checks: if fHasData==0, it tries ReadFromDisk.
@@ -393,7 +393,7 @@ BOOST_FIXTURE_TEST_CASE(legacy_vs_frontier_equivalence, FrontierTestFixture)
     // pE: trust 4 <= 8 → skip
     // No eligible candidate → legacy returns early
 
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1;
     CBlockIndex* frontier = EvaluateCandidateFrontier();
@@ -408,7 +408,7 @@ BOOST_FIXTURE_TEST_CASE(legacy_vs_frontier_equivalence, FrontierTestFixture)
     // pF trust 12 > 8 → eligible
     set_best(pC); // keep best as C initially
 
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1;
     frontier = EvaluateCandidateFrontier();
@@ -441,7 +441,7 @@ BOOST_FIXTURE_TEST_CASE(multiple_side_tips_set, FrontierTestFixture)
     mapBlockIndex[hb] = pb;
     set_best(p2);
 
-    RebuildCandidateTips();
+    { LOCK(cs_main); RebuildCandidateTips(); }   // core: RebuildCandidateTips asserts cs_main
     for (auto& entry : mapCandidateTips)
         entry.second.fHasData = 1;
     // Expected leaves = {p2, pa, pb}

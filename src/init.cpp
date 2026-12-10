@@ -1491,6 +1491,9 @@ static bool AppInit2WithOutcome(bool& cleanExit)
         std::string loadErr;
         if (!InitBlockIndexAuthoritative(v2Root, &loadErr))
             return InitError(strprintf("Block Index V2 load failed: %s", loadErr.c_str()));
+        // core (defect): PrintBlockTree() asserts cs_main; the
+        // diagnostic entry points must hold it exactly like production callers do.
+        LOCK(cs_main);
         PrintBlockTree();
         cleanExit = true;
         return false;
@@ -1855,6 +1858,8 @@ authoritative_startup_ready:
 
     if (GetBoolArg("-printblockindex") || GetBoolArg("-printblocktree"))
     {
+        // core (defect): PrintBlockTree() asserts cs_main.
+        LOCK(cs_main);
         PrintBlockTree();
         cleanExit = true;
         return false;

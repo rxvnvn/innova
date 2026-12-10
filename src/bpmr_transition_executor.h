@@ -151,6 +151,17 @@ public:
     // the single-writer contract (A): TB_STOPPED means the executor has been shut down, so no new
     // authoritative state may be bound at all (the store is being closed).
     TipBindResult TryInitDurableTip(uint64_t nHeight, uint64_t nId);
+    // core §4 (defect): align the durable-tip mirror with the authority
+    // when a commit happened OUTSIDE this executor (the documented fail-safe inline
+    // SetBestChain fallback after TR_FAILED_COMMIT, or a restart-equivalent
+    // reconcile in a test). The mirror is only a CACHE of the durable tip that
+    // I1/I2 are judged against; a divergence in EITHER direction makes the next
+    // extension look "non-dense/parent mismatch" (it is then demoted to a durable
+    // SIDE record, and a side record at tip+1 cannot be promoted back: Append is
+    // idempotent and ReorgActiveTo requires fork < tip). Alignment is refused after
+    // shutdown, returns true only when the mirror actually changed, and the caller
+    // logs it — never a silent rewrite.
+    bool AlignDurableTipTo(uint64_t nHeight, uint64_t nId);
     bool TipInitialized() const { return fTipInitialized_.load(); }
 
     // Snapshot of committed state (what a reader may serve, I5).

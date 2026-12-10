@@ -339,6 +339,44 @@ static void BpmEnsureDurableTipBound(BlockIndexAuthoritativeLive* pLive)
     fflush(stdout);
 }
 
+// core §4 (defect defect): the single writer's durable-tip mirror is the
+// I1/I2 anchor. A commit that happens OUTSIDE the executor — the documented
+// fail-safe inline SetBestChain fallback after a refused transition, or the
+// restart-equivalent reconcile a reorg fixture performs in-process — advances the
+// authoritative tip without touching that mirror. Every later extension is then
+// judged against a stale tip and demoted to a durable SIDE record, and a side
+// record at tip+1 cannot be promoted back (Append is idempotent; ReorgActiveTo
+// requires fork < tip), so the block is finally refused by the durable-tip gate
+// even though the chain is consistent. Re-align the mirror with the authority
+// before a transition is judged (in EITHER direction — a fail-stop C phase can
+// commit a different block at the same height, and the fail-safe fallback reorg
+// can move the branch down): while cs_main is held no commit callback can run, so
+// the value read here is the tip the next judgement must use.
+static void BpmResyncDurableTipToAuthority(BlockIndexAuthoritativeLive* pLive)
+{
+    if (pLive == NULL || !pLive->IsOpen())
+        return;
+    bpmr::TransitionExecutor* pExec = BpmGetExecutor();
+    if (!pExec->TipInitialized())
+        return;                                  // first bind keeps its own contract
+    const BlockIndexTipAuthority* pTip = pLive->TipAuthority();
+    if (pTip == NULL)
+        return;
+    const uint256 logHash = pTip->TipHash();
+    if (logHash == uint256(0))
+        return;                                  // immutable-base window: no logical tip yet
+    const uint64_t h = (uint64_t)pTip->TipHeight();
+    const uint64_t id = BpmHashFingerprint(logHash);
+    const uint64_t wasH = pExec->DurableTipHeight();
+    const uint64_t wasId = pExec->DurableTipId();
+    if (!pExec->AlignDurableTipTo(h, id))
+        return;
+    printf("BPM_DURABLE_TIP_RESYNC from=%llu/%016llx to=%llu/%016llx (a commit changed the authority outside the single writer)\n",
+           (unsigned long long)wasH, (unsigned long long)wasId,
+           (unsigned long long)h, (unsigned long long)id);
+    fflush(stdout);
+}
+
 // core §3: RAII for the cs_main release window. Every path that drops cs_main
 // around a BPM transition must restore exactly the same recursion levels, even if
 // the executor throws (allocation failure or a future code change). The destructor
@@ -383,6 +421,9 @@ static bpmr::TransitionOutcome BpmRunBlockTransition(
 {
     bpmr::TransitionExecutor* pExec = BpmGetExecutor();
     req.pUser = pPrep;
+    // core §4 (defect): judge the transition against the REAL durable tip.
+    if (pPrep != NULL)
+        BpmResyncDurableTipToAuthority(pPrep->pLive);
     static std::atomic<bool> fReleaseWindow(false);
     bool fExpected = false;
 
@@ -8630,17 +8671,36 @@ bool CBlock::ConnectBlock(CBlockIndex* pindex, bool fJustCheck, CConnectSupplyAc
 // R3F test-only fault injection for the production authority transition path
 // (declared main.h). Inert unless armed by a test; one-shot.
 static std::set<std::string> g_mainFailpoints;
+// core (§4): sticky failpoints model a DETERMINISTIC failure (every attempt
+// fails). A one-shot injector stops modelling it as soon as the production path
+// retries a refused transition inline, so the fixture would silently test the
+// retry path instead of the abort path. Hit counters let a caller prove that the
+// boundary was reached even though the failpoint was never consumed.
+static std::set<std::string> g_mainStickyFailpoints;
+static std::map<std::string, uint64_t> g_mainFailpointHits;
 void MainFailpointSetForTesting(const std::string& name, bool armed)
 {
     if (armed) g_mainFailpoints.insert(name);
-    else g_mainFailpoints.erase(name);
+    else { g_mainFailpoints.erase(name); g_mainStickyFailpoints.erase(name); }
+}
+void MainFailpointSetStickyForTesting(const std::string& name, bool sticky)
+{
+    if (sticky) g_mainStickyFailpoints.insert(name);
+    else g_mainStickyFailpoints.erase(name);
+}
+uint64_t MainFailpointHitCountForTesting(const std::string& name)
+{
+    std::map<std::string, uint64_t>::const_iterator it = g_mainFailpointHits.find(name);
+    return it == g_mainFailpointHits.end() ? 0 : it->second;
 }
 bool MainFailpointHitForTesting(const std::string& name)
 {
     std::set<std::string>::iterator it = g_mainFailpoints.find(name);
     if (it == g_mainFailpoints.end())
         return false;
-    g_mainFailpoints.erase(it);
+    if (g_mainStickyFailpoints.count(name) == 0)
+        g_mainFailpoints.erase(it);
+    ++g_mainFailpointHits[name];
     return true;
 }
 // ATOMIC-REORG test seam: NON-consuming query so a caller can tell whether a
@@ -12030,7 +12090,9 @@ static bool s16_AuthV2InvalidateBody(const uint256& hash, std::string& strError)
         }
     }
 
-    if (tip->ApplyOperatorInvalidAndReorg(hash, true, fork, branch, bheights, &ferr) != BLOCK_INDEX_TIP_OK)
+    const BlockIndexTipStatus opStatus =
+        tip->ApplyOperatorInvalidAndReorg(hash, true, fork, branch, bheights, &ferr);
+    if (opStatus != BLOCK_INDEX_TIP_OK)
     {
         // Blockindex unchanged (still full) but the store was unwound behind it:
         // replay the store forward so the two authorities converge before we
@@ -12038,6 +12100,24 @@ static bool s16_AuthV2InvalidateBody(const uint256& hash, std::string& strError)
         if (s16_V2Armed())
             s16::ReconcileStore3AToChain(s16::g_chainObserve.store, NULL);
         strError = "authoritative invalidate failed: " + ferr; return false;
+    }
+    // core §3 (defect defect): the store was unwound to the fork BEFORE
+    // the fused commit, and the re-selected active branch was committed to BI-V2 but
+    // never applied to Store3A. The publish step verifies I4 against the durable tip,
+    // so a successful operator invalidate was turned into FAILED_PUBLISH + a global
+    // fail-stop ("Store3A tip h=fork != BI-V2 tip h=tip") while the index had already
+    // committed. Apply the committed branch to the store NOW with the same forward
+    // replay the startup reconciliation and the failure path above use; a replay
+    // failure keeps the fail-closed semantics (needsRecovery + error).
+    if (s16_V2Armed() && !branch.empty())
+    {
+        std::string repErr;
+        if (!s16::ReconcileStore3AToChain(s16::g_chainObserve.store, &repErr))
+        {
+            s16::g_chainObserve.needsRecovery = true;
+            strError = "authoritative invalidate: store replay to the committed tip failed: " + repErr;
+            return false;
+        }
     }
     if (MainFailpointHitForTesting("FP_AFTER_V2_COMMIT_BEFORE_LEGACY_MIRROR"))
     { strError = "failpoint FP_AFTER_V2_COMMIT_BEFORE_LEGACY_MIRROR"; return false; }
@@ -12073,6 +12153,7 @@ static bpmr::TransitionOutcome BpmRunOperatorTransition(
 {
     bpmr::TransitionExecutor* pExec = BpmGetExecutor();
     BpmEnsureDurableTipBound(GetAuthoritativeLiveAuthority());
+    BpmResyncDurableTipToAuthority(GetAuthoritativeLiveAuthority());
 
     BpmrPreparedCommit prep;
     prep.pLive = GetAuthoritativeLiveAuthority();
