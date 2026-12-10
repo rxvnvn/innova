@@ -279,6 +279,13 @@ Value importwallet(const Array& params, bool fHelp)
     int64_t nTimeBegin = pindexBest->nTime;
 
     bool fGood = true;
+    // core / WALLET-IMPORT-FAIL-OPEN: count what the file actually yielded.
+    // A dump line with a single token (a bare WIF, no timestamp) used to be skipped
+    // silently and, when every line looked like that, importwallet returned success
+    // with zero keys imported (observed 2026-12-10: result=null, nothing imported).
+    int nImported = 0;
+    int nAlready = 0;
+    int nMalformed = 0;
 
     while (file.good()) {
         std::string line;
@@ -288,11 +295,17 @@ Value importwallet(const Array& params, bool fHelp)
 
         std::vector<std::string> vstr;
         boost::split(vstr, line, boost::is_any_of(" "));
-        if (vstr.size() < 2)
+        if (vstr.size() < 2) {
+            // Fail-closed accounting: this is the shape produced by one-WIF-per-line
+            // files. It is NOT a valid dump line (the timestamp is required).
+            ++nMalformed;
             continue;
+        }
         CBitcoinSecret vchSecret;
-        if (!vchSecret.SetString(vstr[0]))
+        if (!vchSecret.SetString(vstr[0])) {
+            ++nMalformed;
             continue;
+        }
 
         CKey key = vchSecret.GetKey();
         CPubKey pubkey = key.GetPubKey();
@@ -300,6 +313,7 @@ Value importwallet(const Array& params, bool fHelp)
 
         if (pwalletMain->HaveKey(keyid)) {
             printf("Skipping import of %s (key already present)\n", CBitcoinAddress(keyid).ToString().c_str());
+            ++nAlready;
             continue;
         }
         int64_t nTime = DecodeDumpTime(vstr[1]);
@@ -322,6 +336,7 @@ Value importwallet(const Array& params, bool fHelp)
             fGood = false;
             continue;
         }
+        ++nImported;
         pwalletMain->mapKeyMetadata[keyid].nCreateTime = nTime;
         if (fLabel)
             pwalletMain->SetAddressBookName(keyid, strLabel);
@@ -365,6 +380,19 @@ Value importwallet(const Array& params, bool fHelp)
 
     if (!fGood)
         throw JSONRPCError(RPC_WALLET_ERROR, "Error adding some keys to wallet");
+
+    // Nothing imported AND nothing already present means the file produced no usable
+    // key at all - report that instead of returning a silent success. A re-import of
+    // an already-loaded dump (nAlready > 0) stays a successful no-op.
+    if (nImported == 0 && nAlready == 0) {
+        throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
+            "importwallet: no keys imported (%d malformed line(s) skipped). "
+            "Each line must be '<WIF> <YYYY-MM-DDTHH:MM:SSZ> [label=...]'; "
+            "a bare WIF per line is not a dump line.",
+            nMalformed));
+    }
+    printf("importwallet: imported=%d already_present=%d malformed=%d\n",
+           nImported, nAlready, nMalformed);
 
     return Value::null;
 }
