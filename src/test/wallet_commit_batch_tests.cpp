@@ -206,6 +206,7 @@ BOOST_AUTO_TEST_CASE(commit_scope_abort_and_commit_cover_new_tx_record)
 BOOST_AUTO_TEST_CASE(commit_scope_covers_spent_marks_on_abort_and_commit)
 {
     BOOST_REQUIRE(pwalletMain != NULL);
+    LOCK(pwalletMain->cs_wallet);
 
     const uint256 prevAbortParent(HexU256("51d4a2b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70819"));
     CKey testKey;
