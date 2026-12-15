@@ -160,6 +160,14 @@ public:
         return Write(std::make_pair(std::string("tx"), hash), wtx);
     }
 
+    // Read one wallet-tx record back (test/verification helper: mirrors the
+    // WriteTx serialization exactly, so a record written through a shared
+    // commit-scope handle can be diffed against the legacy per-call path).
+    bool ReadTx(uint256 hash, CWalletTx& wtx)
+    {
+        return Read(std::make_pair(std::string("tx"), hash), wtx);
+    }
+
     bool EraseTx(uint256 hash)
     {
         nWalletDBUpdated++;

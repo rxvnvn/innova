@@ -478,10 +478,13 @@ public:
     TxItems OrderedTxItems(std::list<CAccountingEntry>& acentries, std::string strAccount = "", bool fShowCoinstake = true);
 
     void MarkDirty();
-    bool AddToWallet(const CWalletTx& wtxIn);
+    // pwalletdbIn: share an already-open wallet DB handle across the add and
+    // any record writes the caller does around it (see CWalletTx::WriteToDisk).
+    // NULL opens/finalizes a private handle per call, as before.
+    bool AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdbIn = NULL);
     bool AddToWalletIfInvolvingMe(const CTransaction& tx, const CBlock* pblock, bool fUpdate = false, bool fFindBlock = false);
     bool EraseFromWallet(uint256 hash);
-    void WalletUpdateSpent(const CTransaction& prevout, bool fBlock = false);
+    void WalletUpdateSpent(const CTransaction& prevout, bool fBlock = false, CWalletDB* pwalletdbIn = NULL);
     // By-value rescan (A.10.1k/D-prereq). Scans the active chain by HEIGHT from
     // `startHeight` to the reader's active height, reading each block by
     // nFile/nBlockPos WITHOUT the resident mapBlockIndex/pnext CBlockIndex graph.
@@ -1410,7 +1413,13 @@ public:
         return true;
     }
 
-    bool WriteToDisk();
+    // Write the wallet-tx record to disk. When the caller already holds an
+    // open CWalletDB handle (e.g. CWallet::CommitTransaction writing the new
+    // tx and every spent input inside one commit), pass it so the record
+    // writes land on one handle and BDB's txn_checkpoint runs once at the end
+    // of scope instead of once per record. NULL keeps the old behaviour of
+    // opening (and checkpointing) a fresh handle per call.
+    bool WriteToDisk(CWalletDB* pwalletdbIn = NULL);
 
     int64_t GetTxTime() const;
     int GetRequestCount() const;
