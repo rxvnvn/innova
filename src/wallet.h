@@ -481,7 +481,7 @@ public:
     // pwalletdbIn: share an already-open wallet DB handle across the add and
     // any record writes the caller does around it (see CWalletTx::WriteToDisk).
     // NULL opens/finalizes a private handle per call, as before.
-    bool AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdbIn = NULL);
+    bool AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdbIn = NULL, bool* pfTxnStarted = NULL);
     bool AddToWalletIfInvolvingMe(const CTransaction& tx, const CBlock* pblock, bool fUpdate = false, bool fFindBlock = false);
     bool EraseFromWallet(uint256 hash);
     void WalletUpdateSpent(const CTransaction& prevout, bool fBlock = false, CWalletDB* pwalletdbIn = NULL);

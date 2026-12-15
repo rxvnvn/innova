@@ -963,8 +963,9 @@ void CWallet::WalletUpdateSpent(const CTransaction &tx, bool fBlock, CWalletDB* 
         const bool fOwnHandle = (pwalletdbIn == NULL);
         CWalletDB* pwalletdbSpent = pwalletdbIn ? pwalletdbIn
                                     : (fFileBacked ? new CWalletDB(strWalletFile, "r+") : NULL);
+        const bool fInCallerTxn = (pwalletdbSpent && pwalletdbSpent->GetAtActiveTxn() != NULL);
         bool fSpentTxn = false;
-        if (pwalletdbSpent)
+        if (pwalletdbSpent && !fInCallerTxn)
         {
             fSpentTxn = pwalletdbSpent->TxnBegin(DB_TXN_SYNC);
             if (!fSpentTxn)
@@ -1043,7 +1044,7 @@ void CWallet::MarkDirty()
     }
 }
 
-bool CWallet::AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdbIn)
+bool CWallet::AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdbIn, bool* pfTxnStarted)
 {
     uint256 hash = wtxIn.GetHash();
     {
@@ -1056,7 +1057,7 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdbIn)
         if (fInsertedNew)
         {
             wtx.nTimeReceived = GetAdjustedTime();
-            wtx.nOrderPos = IncOrderPosNext();
+            wtx.nOrderPos = IncOrderPosNext(pwalletdbIn);
 
             wtx.nTimeSmart = wtx.nTimeReceived;
             if (wtxIn.hashBlock != 0)
@@ -1134,10 +1135,6 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdbIn)
         //// debug print
         printf("AddToWallet %s  %s%s\n", wtxIn.GetHash().ToString().substr(0,10).c_str(), (fInsertedNew ? "new" : ""), (fUpdated ? "update" : ""));
 
-        // Write to disk
-        if (fInsertedNew || fUpdated)
-            if (!wtx.WriteToDisk(pwalletdbIn))
-                return false;
 #ifndef QT_GUI
         // If default receiving address gets used, replace it with a new one
         if (vchDefaultKey.IsValid()) {
@@ -1157,6 +1154,30 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdbIn)
             }
         }
 #endif
+        // Write to disk. A caller that passes pfTxnStarted (CommitTransaction) gets
+        // ONE durable BDB transaction covering the new-tx record and the spent-mark
+        // updates in WalletUpdateSpent() below; the caller commits it after the
+        // remaining spend-marker writes, so a crash at any intermediate point leaves
+        // no outgoing tx recorded without its spent inputs (or vice versa).
+        if (fInsertedNew || fUpdated)
+        {
+            if (pfTxnStarted && pwalletdbIn && !pwalletdbIn->GetAtActiveTxn())
+            {
+                if (pwalletdbIn->TxnBegin(DB_TXN_SYNC))
+                    *pfTxnStarted = true;
+                else
+                    printf("AddToWallet: commit transaction begin FAILED; falling back to per-record writes\n");
+            }
+            if (!wtx.WriteToDisk(pwalletdbIn))
+            {
+                if (pfTxnStarted && *pfTxnStarted)
+                {
+                    pwalletdbIn->TxnAbort();
+                    *pfTxnStarted = false;
+                }
+                return false;
+            }
+        }
         // since AddToWallet is called directly for self-originating transactions, check for consumption of own coins
         WalletUpdateSpent(wtx, (wtxIn.hashBlock != 0), pwalletdbIn);
 
@@ -4945,7 +4966,8 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
             // Add tx to wallet, because if it has change it's also ours,
             // otherwise just for transaction history.
             const uint64_t tAdd0 = txlat::MaybeNowUs();
-            AddToWallet(wtxNew, pwalletdb);
+            bool fCommitTxn = false;
+            AddToWallet(wtxNew, pwalletdb, &fCommitTxn);
             nWriteUsTotal += txlat::MaybeNowUs() - tAdd0;
             nWriteCalls++; // AddToWallet persists the new tx itself
 
@@ -4958,13 +4980,20 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
             // commit is both faster and more coherent than N independent
             // writes. A failed begin falls back to the previous per-record
             // writes.
-            bool fSpentTxn = false;
-            if (pwalletdb)
+            // Reuse the transaction AddToWallet already opened (if any); never start
+            // a nested BDB transaction on the same handle. Only when AddToWallet made
+            // no write (no changed/new tx record) do we open one for the spend marks.
+            bool fSpentTxn = fCommitTxn;
+            if (pwalletdb && !pwalletdb->GetAtActiveTxn())
             {
                 fSpentTxn = pwalletdb->TxnBegin(DB_TXN_SYNC);
                 if (!fSpentTxn)
                     printf("CommitTransaction: spent-mark transaction begin FAILED; "
                            "falling back to per-record writes\n");
+            }
+            else if (pwalletdb && pwalletdb->GetAtActiveTxn())
+            {
+                fSpentTxn = true;
             }
             BOOST_FOREACH(const CTxIn& txin, wtxNew.vin)
             {
@@ -5004,11 +5033,14 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
             {
                 if (!pwalletdb->TxnCommit())
                 {
-                    // The transaction is already in the wallet; the spent flags will be
-                    // re-aligned against the Store3A authority by FixSpentCoins on the
-                    // next audit/repair, so this must not lose the created transaction.
-                    printf("CommitTransaction: spent-mark transaction COMMIT FAILED; "
-                           "spent flags will be repaired against the spend authority\n");
+                    // New-tx record and spent marks commit or abort together now; a failed
+                    // commit means the wallet was not changed on disk, so do not broadcast
+                    // a transaction whose recording did not become durable.
+                    printf("CommitTransaction: commit transaction COMMIT FAILED; "
+                           "refusing to broadcast an unrecorded transaction\n");
+                    txlat::DurUs("commit_lock_cs_main_wallet_hold", commitHoldStartUs);
+                    delete pwalletdb;
+                    return false;
                 }
                 txlat::Mark("spent_commit");
             }
