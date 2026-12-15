@@ -28,6 +28,17 @@ void SetEnabled(bool on) {
 }
 bool Enabled() { return g_enabled.load(); }
 
+uint64_t MonotonicUs() {
+    auto now = std::chrono::steady_clock::now();
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+               now.time_since_epoch()).count();
+}
+
+uint64_t MaybeNowUs() {
+    if (!g_enabled.load()) return 0;
+    return MonotonicUs();
+}
+
 uint64_t MonotonicMs() {
     auto now = std::chrono::steady_clock::now();
     return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -49,5 +60,18 @@ void Mark(const char* name, int64_t a, int64_t b) {
             " a=%" PRId64 " b=%" PRId64 "\n",
             name, now, now - g_t0, now - g_last, a, b);
     g_last = now;
+}
+
+void DurUs(const char* name, uint64_t sinceUs, int64_t a, int64_t b) {
+    if (!g_enabled.load()) return;
+    uint64_t now = MaybeNowUs();
+    TXL_OUT("[TXLAT] dur=%s us=%" PRIu64 " a=%" PRId64 " b=%" PRId64 "\n",
+            name, now - sinceUs, a, b);
+}
+
+void ScopedSpan::SpanEnd(const char* name, uint64_t startUs, int64_t a, int64_t b) {
+    uint64_t now = MonotonicUs();
+    TXL_OUT("[TXLAT] span=%s us=%" PRIu64 " a=%" PRId64 " b=%" PRId64 "\n",
+            name, now - startUs, a, b);
 }
 } // namespace txlat

@@ -945,7 +945,7 @@ CWallet::TxItems CWallet::OrderedTxItems(std::list<CAccountingEntry>& acentries,
     return txOrdered;
 }
 
-void CWallet::WalletUpdateSpent(const CTransaction &tx, bool fBlock)
+void CWallet::WalletUpdateSpent(const CTransaction &tx, bool fBlock, CWalletDB* pwalletdbIn)
 {
     // Anytime a signature is successfully verified, it's proof the outpoint is spent.
     // Update the wallet spent flag if it doesn't know due to wallet.dat being
@@ -958,7 +958,11 @@ void CWallet::WalletUpdateSpent(const CTransaction &tx, bool fBlock)
         // per input on an HDD-backed datadir, so a 318-input AddToWallet() blocked for
         // ~30 s and a 573-input sendtoaddress for ~95 s. Same records, same order, one
         // durable commit. A failed begin falls back to the previous per-record writes.
-        CWalletDB* pwalletdbSpent = fFileBacked ? new CWalletDB(strWalletFile, "r+") : NULL;
+        // A caller-supplied handle (CommitTransaction) is shared for the whole
+        // commit scope; otherwise a private handle is opened for this call.
+        const bool fOwnHandle = (pwalletdbIn == NULL);
+        CWalletDB* pwalletdbSpent = pwalletdbIn ? pwalletdbIn
+                                    : (fFileBacked ? new CWalletDB(strWalletFile, "r+") : NULL);
         bool fSpentTxn = false;
         if (pwalletdbSpent)
         {
@@ -1025,7 +1029,7 @@ void CWallet::WalletUpdateSpent(const CTransaction &tx, bool fBlock)
                 printf("WalletUpdateSpent: spent-mark transaction COMMIT FAILED; "
                        "spent flags will be repaired against the spend authority\n");
         }
-        if (pwalletdbSpent)
+        if (pwalletdbSpent && fOwnHandle)
             delete pwalletdbSpent;
     }
 }
@@ -1039,7 +1043,7 @@ void CWallet::MarkDirty()
     }
 }
 
-bool CWallet::AddToWallet(const CWalletTx& wtxIn)
+bool CWallet::AddToWallet(const CWalletTx& wtxIn, CWalletDB* pwalletdbIn)
 {
     uint256 hash = wtxIn.GetHash();
     {
@@ -1132,7 +1136,7 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn)
 
         // Write to disk
         if (fInsertedNew || fUpdated)
-            if (!wtx.WriteToDisk())
+            if (!wtx.WriteToDisk(pwalletdbIn))
                 return false;
 #ifndef QT_GUI
         // If default receiving address gets used, replace it with a new one
@@ -1154,7 +1158,7 @@ bool CWallet::AddToWallet(const CWalletTx& wtxIn)
         }
 #endif
         // since AddToWallet is called directly for self-originating transactions, check for consumption of own coins
-        WalletUpdateSpent(wtx, (wtxIn.hashBlock != 0));
+        WalletUpdateSpent(wtx, (wtxIn.hashBlock != 0), pwalletdbIn);
 
         // Notify UI of new or updated transaction
         NotifyTransactionChanged(this, hash, fInsertedNew ? CT_NEW : CT_UPDATED);
@@ -1564,8 +1568,13 @@ void CWalletTx::AddSupportingTransactions()
     reverse(vtxPrev.begin(), vtxPrev.end());
 }
 
-bool CWalletTx::WriteToDisk()
+bool CWalletTx::WriteToDisk(CWalletDB* pwalletdbIn)
 {
+    // Caller-supplied handle: batch many record writes under one handle so
+    // CDB::Close() (which checkpoints the BDB log) runs once per commit scope,
+    // not once per record. NULL: open a private handle as before.
+    if (pwalletdbIn)
+        return pwalletdbIn->WriteTx(GetHash(), *this);
     return CWalletDB(pwallet->strWalletFile).WriteTx(GetHash(), *this);
 }
 
@@ -2331,7 +2340,7 @@ void CWallet::AvailableCoins(vector<COutput>& vCoins, bool fOnlyConfirmed, const
     ++g_nAvailableCoinsCalls;
     vCoins.clear();
 
-
+    txlat::ScopedSpan availSpan("availcoins");
     {
         LOCK2(cs_main, cs_wallet);
         for (map<uint256, CWalletTx>::const_iterator it = mapWallet.begin(); it != mapWallet.end(); ++it)
@@ -2369,6 +2378,7 @@ void CWallet::AvailableCoins(vector<COutput>& vCoins, bool fOnlyConfirmed, const
 
         }
     }
+    availSpan.set_b((int64_t)vCoins.size());
 }
 
 void CWallet::AvailableCoinsMN(vector<COutput>& vCoins, bool fOnlyConfirmed, bool fOnlyUnlocked, const CCoinControl *coinControl, AvailableCoinsType coin_type) const
@@ -2961,6 +2971,8 @@ static bool CmpDepth(const CWalletTx* a, const CWalletTx* b) { return a->nTime >
 
 bool CWallet::SelectCoinsMinConf(int64_t nTargetValue, unsigned int nSpendTime, int nConfMine, int nConfTheirs, vector<COutput> vCoins, set<pair<const CWalletTx*,unsigned int> >& setCoinsRet, int64_t& nValueRet, std::map<const CWalletTx*, bool>* pIsFromMeCache, CoinSelectionRandBytesFn randBytes) const
 {
+    txlat::ScopedSpan confSpan("minconf");
+    confSpan.set_a((int64_t)vCoins.size()); // candidate UTXOs offered
     setCoinsRet.clear();
     nValueRet = 0;
 
@@ -3078,11 +3090,16 @@ bool CWallet::SelectCoinsMinConf(int64_t nTargetValue, unsigned int nSpendTime, 
     vector<char> vfBest;
     int64_t nBest;
 
-    txlat::Mark("sel_dp_start", (int64_t)vValue.size());
-    ApproximateBestSubset(vValue, nTotalLower, nTargetValue, vfBest, nBest, 1000, rng);
-    txlat::Mark("sel_dp_done", (int64_t)nBest);
-    if (nBest != nTargetValue && nTotalLower >= nTargetValue + CENT)
-        ApproximateBestSubset(vValue, nTotalLower, nTargetValue + CENT, vfBest, nBest, 1000, rng);
+    {
+        txlat::ScopedSpan approxSpan("approx_subset");
+        approxSpan.set_a((int64_t)vValue.size());
+        txlat::Mark("sel_dp_start", (int64_t)vValue.size());
+        ApproximateBestSubset(vValue, nTotalLower, nTargetValue, vfBest, nBest, 1000, rng);
+        txlat::Mark("sel_dp_done", (int64_t)nBest);
+        if (nBest != nTargetValue && nTotalLower >= nTargetValue + CENT)
+            ApproximateBestSubset(vValue, nTotalLower, nTargetValue + CENT, vfBest, nBest, 1000, rng);
+        approxSpan.set_b(nValueRet);
+    }
 
     // If we have a bigger coin and (either the stochastic approximation didn't find a good solution,
     //                                   or the next bigger coin is closer), return the bigger coin
@@ -3433,8 +3450,11 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
 
     wtxNew.BindWallet(this);
 
+    const uint64_t lockWaitStartUs = txlat::MaybeNowUs();
     {
         LOCK2(cs_main, cs_wallet);
+        txlat::DurUs("lock_cs_main_wallet_wait", lockWaitStartUs);
+        const uint64_t lockHoldStartUs = txlat::MaybeNowUs();
         // txdb must be opened before the mapWallet lock
         const size_t nLockedBefore = setLockedCoins.size();
         printf("CreateTransaction: locked_before=%" PRIszu "\n", nLockedBefore);
@@ -3451,8 +3471,10 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
             std::vector<COutput> vCoins;
             AvailableCoins(vCoins, true, coinControl);
             txlat::Mark("coinspool", (int64_t)vCoins.size());
+            int64_t nAttempts = 1;
             while (true)
             {
+                txlat::Mark("attempt", nAttempts);
                 wtxNew.vin.clear();
                 wtxNew.vout.clear();
                 wtxNew.fFromMe = true;
@@ -3502,6 +3524,7 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
                 int64_t nValueIn = 0;
                 if (!SelectCoinsFromPool(nTotalValue, wtxNew.nTime, vCoins, setCoins, nValueIn, coinControl))
                 {
+                    txlat::Mark("fail_selectcoins");
                     strFailReason = _("Insufficient funds");
                     return false;
                 }
@@ -3552,6 +3575,8 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
 
                 if (nChange > 0)
                 {
+                    txlat::ScopedSpan changeSpan("change_ctor");
+                    changeSpan.set_a(nChange);
                     CScript scriptChange;
 
                     if (scriptChangeOverride && !scriptChangeOverride->empty())
@@ -3613,15 +3638,19 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
 
                 // Sign
                 int nIn = 0;
-                BOOST_FOREACH(const PAIRTYPE(const CWalletTx*,unsigned int)& coin, setCoins)
                 {
-                    if (!SignSignature(*this, *coin.first, wtxNew, nIn++))
+                    txlat::ScopedSpan signSpan("sign_inputs");
+                    BOOST_FOREACH(const PAIRTYPE(const CWalletTx*,unsigned int)& coin, setCoins)
                     {
-                        strFailReason = _("Signing transaction failed");
-                        return false;
+                        if (!SignSignature(*this, *coin.first, wtxNew, nIn++))
+                        {
+                            strFailReason = _("Signing transaction failed");
+                            return false;
+                        }
                     }
+                    signSpan.set_b(nIn);
                 }
-                txlat::Mark("sign", nIn);
+                txlat::Mark("sign", (int64_t)nIn);
 
                 // Limit size
                 unsigned int nBytes = ::GetSerializeSize(*(CTransaction*)&wtxNew, SER_NETWORK, PROTOCOL_VERSION);
@@ -3640,6 +3669,7 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
                 if (nFeeRet < max(nPayFee, nMinFee))
                 {
                     nFeeRet = max(nPayFee, nMinFee);
+                    nAttempts++;
                     continue;
                 }
 
@@ -3653,6 +3683,8 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
             printf("CreateTransaction: success locked_by_attempt=%" PRIszu
                    " locked_total=%" PRIszu "\n",
                    wtxNew.vReservedCoins.size(), setLockedCoins.size());
+            txlat::Mark("fee_retries", nAttempts - 1);
+            txlat::DurUs("lock_cs_main_wallet_hold", lockHoldStartUs);
         }
     }
     return true;
@@ -4888,44 +4920,48 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
             wtxNew.mapValue[item.first] = item.second;
     };
 
+    const uint64_t commitLockWaitStartUs = txlat::MaybeNowUs();
     {
         LOCK2(cs_main, cs_wallet);
+        txlat::DurUs("commit_lock_cs_main_wallet_wait", commitLockWaitStartUs);
+        const uint64_t commitHoldStartUs = txlat::MaybeNowUs();
         printf("CommitTransaction:\n%s", wtxNew.ToString().c_str());
         {
-            // This is only to keep the database open to defeat the auto-flush for the
-            // duration of this scope.  This is the only place where this optimization
-            // maybe makes sense; please don't do it anywhere else.
-            CWalletDB* pwalletdb = fFileBacked ? new CWalletDB(strWalletFile,"r") : NULL;
-
-            // Spent-flag persistence for THIS transaction's inputs. "r" above is
-            // read-only (db.cpp: fReadOnly when the mode has no '+' or 'w'), so the
-            // per-input mark below used to open its own read-write CWalletDB through
-            // CWalletTx::WriteToDisk() -- one BDB open/close per input. With hundreds
-            // of mining-sized inputs that dominated the RPC: 323 inputs spent 95 s in
-            // CommitTransaction's persistence while coin selection and signing took
-            // ~1 s each. One read-write handle is opened here and reused for every
-            // input, which writes exactly the same records in the same order.
-            CWalletDB* pwalletdbSpent = fFileBacked ? new CWalletDB(strWalletFile,"r+") : NULL;
+            txlat::ScopedSpan commitDbSpan("commit_db");
+            int64_t nWriteCalls = 0;
+            uint64_t nWriteUsTotal = 0;
+            int64_t nWriteResultsOk = 0;
+            // One writable wallet DB handle for the whole commit scope. It is
+            // handed to AddToWallet (new-tx record and the spend-marker updates
+            // inside it) and reused for every per-input WriteTx below. One CDB
+            // close = one BDB txn_checkpoint for the whole commit, instead of
+            // one checkpoint per record write. Records themselves are unchanged
+            // (same WriteTx serialization, same order).
+            CWalletDB* pwalletdb = fFileBacked ? new CWalletDB(strWalletFile, "r+") : NULL;
 
             // Take key pair from key pool so it won't be used again
             reservekey.KeepKey();
 
             // Add tx to wallet, because if it has change it's also ours,
             // otherwise just for transaction history.
-            AddToWallet(wtxNew);
+            const uint64_t tAdd0 = txlat::MaybeNowUs();
+            AddToWallet(wtxNew, pwalletdb);
+            nWriteUsTotal += txlat::MaybeNowUs() - tAdd0;
+            nWriteCalls++; // AddToWallet persists the new tx itself
 
             // Mark old coins as spent
             set<CWalletTx*> setCoins;
-            // One BDB transaction for the whole spent-marking burst: with activeTxn
-            // == NULL every put takes its own implicit transaction and syncs the log,
-            // which on this datadir costs ~100 ms per input (318 inputs = 33 s even
-            // with a shared handle). The marks of one transaction belong together, so
-            // a single commit is both faster and more coherent than N independent
-            // writes. A failed begin falls back to the previous per-record writes.
+            // One BDB transaction for the whole spent-marking burst: with no
+            // active transaction every put takes its own implicit transaction
+            // and syncs the log, which on a large datadir costs ~100 ms per
+            // input. The marks of one transaction belong together, so a single
+            // commit is both faster and more coherent than N independent
+            // writes. A failed begin falls back to the previous per-record
+            // writes.
             bool fSpentTxn = false;
-            if (pwalletdbSpent)
+            if (pwalletdb)
             {
-                fSpentTxn = pwalletdbSpent->TxnBegin(DB_TXN_SYNC);
+                fSpentTxn = pwalletdb->TxnBegin(DB_TXN_SYNC);
                 if (!fSpentTxn)
                     printf("CommitTransaction: spent-mark transaction begin FAILED; "
                            "falling back to per-record writes\n");
@@ -4944,12 +4980,15 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
                 if (coin.IsSpent(txin.prevout.n))
                     continue;
                 coin.MarkSpent(txin.prevout.n);
-                if (pwalletdbSpent)
-                    pwalletdbSpent->WriteTx(coin.GetHash(), coin);
+                const uint64_t tWrite0 = txlat::MaybeNowUs();
+                if (pwalletdb)
+                    pwalletdb->WriteTx(coin.GetHash(), coin);
                 else
                     coin.WriteToDisk();
+                nWriteUsTotal += txlat::MaybeNowUs() - tWrite0;
+                nWriteCalls++;
                 NotifyTransactionChanged(this, coin.GetHash(), CT_UPDATED);
-				vMintingWalletUpdated.push_back(coin.GetHash());
+                vMintingWalletUpdated.push_back(coin.GetHash());
             }
 
             txlat::Mark("spent_loop", (int64_t)wtxNew.vin.size());
@@ -4963,7 +5002,7 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
 
             if (fSpentTxn)
             {
-                if (!pwalletdbSpent->TxnCommit())
+                if (!pwalletdb->TxnCommit())
                 {
                     // The transaction is already in the wallet; the spent flags will be
                     // re-aligned against the Store3A authority by FixSpentCoins on the
@@ -4975,10 +5014,9 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
             }
 
             if (fFileBacked)
-            {
-                delete pwalletdbSpent;
                 delete pwalletdb;
-            }
+            commitDbSpan.set_a(nWriteUsTotal);
+            commitDbSpan.set_b(nWriteCalls);
         }
         txlat::Mark("persisted", (int64_t)wtxNew.vin.size());
 
@@ -5001,6 +5039,7 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
         txlat::Mark("acceptmp");
         wtxNew.RelayWalletTransaction();
         txlat::Mark("relay");
+        txlat::DurUs("commit_lock_cs_main_wallet_hold", commitHoldStartUs);
     }
     return true;
 }
