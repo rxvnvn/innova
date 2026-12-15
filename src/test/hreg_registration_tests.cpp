@@ -759,6 +759,7 @@ BOOST_AUTO_TEST_CASE(rebuild_equals_replay_for_simple_history)
 BOOST_AUTO_TEST_CASE(compat_valid_registration_old_tx_valid_new_state_apply)
 {
     HRegCtxScope scope;   // teardown at the case boundary, before the next case builds
+    LOCK(cs_main);
     ClearHRegStateForTesting();
     SetHRegActivationOverrideForTesting(1);
     CTransaction prev = MakePrevTx(std::vector<CTxOut>(1, MakePrevOut(HREG_COLLATERAL, P2PKHScript(0x11))));
@@ -774,6 +775,7 @@ BOOST_AUTO_TEST_CASE(compat_valid_registration_old_tx_valid_new_state_apply)
 BOOST_AUTO_TEST_CASE(compat_duplicate_marker_old_valid_new_reject)
 {
     HRegCtxScope scope;   // teardown at the case boundary, before the next case builds
+    LOCK(cs_main);
     ClearHRegStateForTesting();
     SetHRegActivationOverrideForTesting(1);
     CTransaction prev = MakePrevTx(std::vector<CTxOut>(1, MakePrevOut(HREG_COLLATERAL, P2PKHScript(0x11))));
@@ -789,6 +791,7 @@ BOOST_AUTO_TEST_CASE(compat_duplicate_marker_old_valid_new_reject)
 BOOST_AUTO_TEST_CASE(compat_malformed_marker_old_valid_new_nonregistration)
 {
     HRegCtxScope scope;   // teardown at the case boundary, before the next case builds
+    LOCK(cs_main);
     ClearHRegStateForTesting();
     SetHRegActivationOverrideForTesting(1);
     CTransaction prev = MakePrevTx(std::vector<CTxOut>(1, MakePrevOut(HREG_COLLATERAL, P2PKHScript(0x11))));
