@@ -156,6 +156,50 @@ BOOST_AUTO_TEST_CASE(batched_commit_records_match_legacy_path)
     BOOST_CHECK(SameRecord(afterLegacy, inWalletShared2));
 }
 
+// Commit-scope atomicity regression: when AddToWallet opens the durable
+// transaction for the caller (CommitTransaction), aborting that transaction
+// must discard the new tx record too; committing it must persist the record.
+BOOST_AUTO_TEST_CASE(commit_scope_abort_and_commit_cover_new_tx_record)
+{
+    BOOST_REQUIRE(pwalletMain != NULL);
+
+    const uint256 prevAbort(HexU256("31b7c0f5b6b5c1a2d3e4f5061728394a5b6c7d8e9fa0b1c2d3e4f50617283940"));
+    CWalletTx aborted(pwalletMain, MakeRawTx(prevAbort));
+    aborted.mapValue["comment"] = "abort-scope";
+    bool started = false;
+    {
+        CWalletDB wdb(WALLET_FILE, "r+");
+        BOOST_CHECK(pwalletMain->AddToWallet(aborted, &wdb, &started));
+        BOOST_CHECK(started);
+        BOOST_CHECK(wdb.TxnAbort());
+        CWalletTx notThere;
+        BOOST_CHECK(!wdb.ReadTx(aborted.GetHash(), notThere));
+    }
+    pwalletMain->mapWallet.erase(aborted.GetHash());
+    {
+        CWalletDB wdb(WALLET_FILE, "r+");
+        CWalletTx notThere;
+        BOOST_CHECK(!wdb.ReadTx(aborted.GetHash(), notThere));
+    }
+
+    const uint256 prevCommit(HexU256("42c8d1a6c7c6d2b3e4f5061728394a5b6c7d8e9fa0b1c2d3e4f50617283940"));
+    CWalletTx committed(pwalletMain, MakeRawTx(prevCommit));
+    committed.mapValue["comment"] = "commit-scope";
+    started = false;
+    {
+        CWalletDB wdb(WALLET_FILE, "r+");
+        BOOST_CHECK(pwalletMain->AddToWallet(committed, &wdb, &started));
+        BOOST_CHECK(started);
+        BOOST_CHECK(wdb.TxnCommit());
+    }
+    {
+        CWalletDB wdb(WALLET_FILE, "r+");
+        CWalletTx there;
+        BOOST_CHECK(wdb.ReadTx(committed.GetHash(), there));
+        BOOST_CHECK_EQUAL(there.mapValue["comment"], "commit-scope");
+    }
+}
+
 // CWalletTx::IsTrusted(nDepth) is IsTrusted() with the depth the caller
 // resolved in the same lock: the two must agree for any wallet tx, and the
 // maturity formula inlined into AvailableCoins must agree with
