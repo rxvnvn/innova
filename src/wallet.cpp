@@ -4967,9 +4967,35 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
             // otherwise just for transaction history.
             const uint64_t tAdd0 = txlat::MaybeNowUs();
             bool fCommitTxn = false;
-            AddToWallet(wtxNew, pwalletdb, &fCommitTxn);
+            const bool fExistedBeforeAdd = mapWallet.count(wtxNew.GetHash()) != 0;
+            const bool fAdded = AddToWallet(wtxNew, pwalletdb, &fCommitTxn);
             nWriteUsTotal += txlat::MaybeNowUs() - tAdd0;
             nWriteCalls++; // AddToWallet persists the new tx itself
+            if (!fAdded)
+            {
+                // WriteToDisk failed (or the add could not be persisted). Do not
+                // start/commit spent marks and never broadcast a transaction whose
+                // wallet record is not durable. Roll back the in-memory insertion
+                // done by AddToWallet when this was a new record and fail closed.
+                if (!fExistedBeforeAdd)
+                    mapWallet.erase(wtxNew.GetHash());
+                for (std::vector<COutPoint>::iterator it = wtxNew.vReservedCoins.begin();
+                     it != wtxNew.vReservedCoins.end(); ++it)
+                {
+                    UnlockCoin(*it);
+                }
+                wtxNew.vReservedCoins.clear();
+                if (pwalletdb)
+                {
+                    if (pwalletdb->GetAtActiveTxn())
+                        pwalletdb->TxnAbort();
+                    delete pwalletdb;
+                }
+                printf("CommitTransaction: AddToWallet FAILED; refusing to commit spent marks "
+                       "or broadcast an unrecorded transaction\n");
+                txlat::DurUs("commit_lock_cs_main_wallet_hold", commitHoldStartUs);
+                return false;
+            }
 
             // Mark old coins as spent
             set<CWalletTx*> setCoins;

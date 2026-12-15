@@ -1378,6 +1378,8 @@ public:
 
         // If no confirmations but it's from us, we can still
         // consider it confirmed if all dependencies are confirmed
+        if (!pwallet)
+            return false; // unbound transaction: fail closed, never dereference
         std::map<uint256, const CMerkleTx*> mapPrev;
         std::vector<const CMerkleTx*> vWorkQueue;
         vWorkQueue.reserve(vtxPrev.size()+1);
@@ -1396,7 +1398,7 @@ public:
             if (!pwallet->IsFromMe(*ptx))
                 return false;
 
-            if (mapPrev.empty())
+            if (mapPrev.empty() && !vtxPrev.empty())
             {
                 BOOST_FOREACH(const CMerkleTx& tx, vtxPrev)
                     mapPrev[tx.GetHash()] = &tx;
@@ -1404,9 +1406,23 @@ public:
 
             BOOST_FOREACH(const CTxIn& txin, ptx->vin)
             {
-                if (!mapPrev.count(txin.prevout.hash))
+                std::map<uint256, const CMerkleTx*>::const_iterator itPrev =
+                    mapPrev.find(txin.prevout.hash);
+                if (itPrev != mapPrev.end())
+                {
+                    vWorkQueue.push_back(itPrev->second);
+                    continue;
+                }
+                // Supporting-tx policy (A): supporting transactions are no
+                // longer persisted, so after a restart vtxPrev is empty.
+                // Resolve the dependency from the wallet map, exactly as the
+                // unspecialised IsTrusted() does; a missing parent still fails
+                // closed. std::map node addresses are stable under insertion.
+                std::map<uint256, CWalletTx>::const_iterator itWallet =
+                    pwallet->mapWallet.find(txin.prevout.hash);
+                if (itWallet == pwallet->mapWallet.end())
                     return false;
-                vWorkQueue.push_back(mapPrev[txin.prevout.hash]);
+                vWorkQueue.push_back(&itWallet->second);
             }
         }
 

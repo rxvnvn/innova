@@ -524,4 +524,42 @@ BOOST_AUTO_TEST_CASE(coin_control_selection_uses_only_chosen_input)
     BOOST_CHECK_EQUAL(wallet.setLockedCoins.size(), 0U);
 }
 
+BOOST_AUTO_TEST_CASE(istrusted_depth_hint_uses_wallet_map_for_empty_vtxprev)
+{
+    BOOST_REQUIRE_MESSAGE(fRegTest, "regtest required");
+    BOOST_REQUIRE_MESSAGE(g_fAuthoritativeStartup, "authoritative startup required");
+    AuthoritativeWalletFixture& fx = SharedFixture();
+    BOOST_REQUIRE_MESSAGE(fx.store.armed, fx.store.err);
+    BOOST_REQUIRE_MESSAGE(fx.Ready(), "real authoritative chain fixture must be ready");
+
+    CWallet& wallet = fx.wallet;
+    CTransaction raw;
+    raw.nVersion = 1;
+    raw.nTime = 1600000000;
+    CTxIn in;
+    in.prevout = COutPoint(fx.fundingTxHash, 0);
+    in.nSequence = 0xffffffff;
+    raw.vin.push_back(in);
+    CTxOut out;
+    out.nValue = 1 * COIN;
+    out.scriptPubKey = fx.wk.script;
+    raw.vout.push_back(out);
+
+    CWalletTx child(&wallet, raw);
+    // The membership check in IsTrusted resolves hashBlock through the active
+    // authority; point it at a real active block, then exercise the zero-depth
+    // dependency path with an explicit hint and empty vtxPrev (the state of a
+    // persisted tx whose supporting transactions were not persisted).
+    child.hashBlock = fx.fundingBlock->GetBlockHash();
+    child.nTime = fx.fundingBlock->GetBlockTime();
+    BOOST_REQUIRE(child.vtxPrev.empty());
+
+    LOCK2(cs_main, wallet.cs_wallet);
+    // The hint selects the zero-depth dependency walk even though the synthetic
+    // record's hashBlock points at an active block; the walk must resolve the
+    // spent parent through mapWallet when vtxPrev is empty (before the fix it
+    // returned false here because mapPrev was empty).
+    BOOST_CHECK(child.IsTrusted(0));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

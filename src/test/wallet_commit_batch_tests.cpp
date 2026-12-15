@@ -200,6 +200,72 @@ BOOST_AUTO_TEST_CASE(commit_scope_abort_and_commit_cover_new_tx_record)
     }
 }
 
+// A commit scope must cover not only the new tx record but also the spent
+// marks WalletUpdateSpent writes for its inputs: abort must roll both back,
+// commit must persist both.
+BOOST_AUTO_TEST_CASE(commit_scope_covers_spent_marks_on_abort_and_commit)
+{
+    BOOST_REQUIRE(pwalletMain != NULL);
+
+    const uint256 prevAbortParent(HexU256("51d4a2b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70819"));
+    CKey testKey;
+    testKey.MakeNewKey(true);
+    CScript parentScript;
+    parentScript.SetDestination(testKey.GetPubKey().GetID());
+    BOOST_REQUIRE(pwalletMain->AddKey(testKey));
+    CTransaction parentAbortTx = MakeRawTx(prevAbortParent);
+    parentAbortTx.vout[0].scriptPubKey = parentScript;
+    CWalletTx parentAbort(pwalletMain, parentAbortTx);
+    parentAbort.mapValue["comment"] = "spent-parent-abort";
+    BOOST_CHECK(pwalletMain->AddToWallet(parentAbort));
+
+    CTransaction spendAbortTx = MakeRawTx(parentAbort.GetHash());
+    CWalletTx spendAbort(pwalletMain, spendAbortTx);
+    spendAbort.mapValue["comment"] = "spent-child-abort";
+    bool started = false;
+    {
+        CWalletDB wdb(WALLET_FILE, "r+");
+        BOOST_CHECK(pwalletMain->AddToWallet(spendAbort, &wdb, &started));
+        BOOST_CHECK(started);
+        BOOST_CHECK(pwalletMain->mapWallet[parentAbort.GetHash()].IsSpent(0));
+        BOOST_CHECK(wdb.TxnAbort());
+        CWalletTx notThere;
+        CWalletTx parentOnDisk;
+        BOOST_CHECK(!wdb.ReadTx(spendAbort.GetHash(), notThere));
+        BOOST_CHECK(wdb.ReadTx(parentAbort.GetHash(), parentOnDisk));
+        BOOST_CHECK(!parentOnDisk.IsSpent(0));
+    }
+    pwalletMain->mapWallet.erase(spendAbort.GetHash());
+    pwalletMain->mapWallet[parentAbort.GetHash()].MarkUnspent(0);
+
+    const uint256 prevCommitParent(HexU256("62e5b3c8d9eaf1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70819aa"));
+    CTransaction parentCommitTx = MakeRawTx(prevCommitParent);
+    parentCommitTx.vout[0].scriptPubKey = parentScript;
+    CWalletTx parentCommit(pwalletMain, parentCommitTx);
+    parentCommit.mapValue["comment"] = "spent-parent-commit";
+    BOOST_CHECK(pwalletMain->AddToWallet(parentCommit));
+
+    CWalletTx spendCommit(pwalletMain, MakeRawTx(parentCommit.GetHash()));
+    spendCommit.mapValue["comment"] = "spent-child-commit";
+    started = false;
+    {
+        CWalletDB wdb(WALLET_FILE, "r+");
+        BOOST_CHECK(pwalletMain->AddToWallet(spendCommit, &wdb, &started));
+        BOOST_CHECK(started);
+        BOOST_CHECK(pwalletMain->mapWallet[parentCommit.GetHash()].IsSpent(0));
+        BOOST_CHECK(wdb.TxnCommit());
+    }
+    {
+        CWalletDB wdb(WALLET_FILE, "r+");
+        CWalletTx childOnDisk;
+        CWalletTx parentOnDisk;
+        BOOST_CHECK(wdb.ReadTx(spendCommit.GetHash(), childOnDisk));
+        BOOST_CHECK(wdb.ReadTx(parentCommit.GetHash(), parentOnDisk));
+        BOOST_CHECK_EQUAL(childOnDisk.mapValue["comment"], "spent-child-commit");
+        BOOST_CHECK(parentOnDisk.IsSpent(0));
+    }
+}
+
 // CWalletTx::IsTrusted(nDepth) is IsTrusted() with the depth the caller
 // resolved in the same lock: the two must agree for any wallet tx, and the
 // maturity formula inlined into AvailableCoins must agree with
