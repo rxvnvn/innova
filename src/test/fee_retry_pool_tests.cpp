@@ -460,7 +460,11 @@ BOOST_AUTO_TEST_CASE(locked_coins_are_excluded_from_pool)
     const CScript& script = fx.wk.script;
 
     COutPoint locked(fx.fundingTxHash, 7);
-    wallet.LockCoin(locked); // manual lock: must not be offered or spent
+    {
+        // LockCoin asserts cs_wallet ownership under DEBUG_LOCKORDER.
+        LOCK(wallet.cs_wallet);
+        wallet.LockCoin(locked); // manual lock: must not be offered or spent
+    }
 
     std::vector<std::pair<CScript, int64_t> > recipients;
     recipients.push_back(std::make_pair(script, 40 * COIN));
