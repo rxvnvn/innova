@@ -272,6 +272,7 @@ BOOST_AUTO_TEST_CASE(authoritative_wallet_depth_trust_json_no_historical_topolog
     std::string error;
     BOOST_REQUIRE_MESSAGE(RetainBlockIndexAuthoritativeNavigator(fx.root.string(), &error), error);
 
+    LOCK(cs_main);
     {
         BlockIndexSnapshot anchor;
         BOOST_REQUIRE(AuthoritativeGetActiveSnapshotByHeight(2, &anchor));

@@ -773,8 +773,8 @@ BOOST_AUTO_TEST_CASE(g1_acceptblock_second_lookup_authority_failure_no_dos)
     parentEvents.clear();
     g_closeBaseReaderAfterParentFound = &reader;
     {
-        ScopedProcessBlockParentObserver observer(CloseBaseReaderAfterParentFound);
         LOCK(cs_main);
+        ScopedProcessBlockParentObserver observer(CloseBaseReaderAfterParentFound);
         const bool fAccepted = ProcessBlock(NULL, block.get());
         BOOST_CHECK(!fAccepted);
     }
