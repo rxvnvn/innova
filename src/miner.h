@@ -21,6 +21,38 @@
 CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake=false, int64_t* pFees = 0,
                        CReserveKey* pReserveKey = 0);
 
+/**
+ * Optional fixed PoW coinbase payout address (-miningaddress).
+ *
+ * Semantics:
+ *  - Filled exactly once at startup by init.cpp from -miningaddress, BEFORE any
+ *    miner thread or RPC template consumer can run; never mutated afterwards.
+ *  - The contained script is used VERBATIM as the miner's PoW coinbase
+ *    vout[0].scriptPubKey (the coinbase output script is the miner's choice;
+ *    this is not a consensus change). Without the option this script stays
+ *    empty and the exact legacy CReserveKey/keypool path runs.
+ *  - The address does NOT have to belong to the local wallet: no key is
+ *    generated, imported or reserved for it, the keypool is never touched
+ *    while this script is active, and the miner never falls back to a
+ *    generated key while it is set.
+ *  - Every block still receives its own independent coinbase UTXO: this only
+ *    rewrites the payout script, no merging/consolidation of outputs happens.
+ */
+extern CScript sMinerFixedPayoutScript;
+
+/**
+ * Validate -miningaddress and install its scriptPubKey ("" clears the script).
+ * Rejects invalid base58/bad checksum payloads and addresses whose version
+ * bytes belong to a network other than the one this node runs on, with a
+ * human-readable error in strError. Returns false on invalid input.
+ * Callers (init) must treat false as fatal: fail closed before mining.
+ */
+bool ParseMiningPayoutAddress(const std::string& strAddress, std::string& strError);
+
+/** Validate the -miningaddress startup option. An explicitly supplied empty
+ *  value fails closed (never silently restores the legacy keypool path). */
+bool ValidateMiningPayoutOption(bool fOptionSet, const std::string& strAddress, std::string& strError);
+
 
 /** Set an explicit coinbase extranonce and rebuild the merkle root. */
 void SetExtraNonce(CBlock* pblock, CBlockIndex* pindexPrev, unsigned int nExtraNonce);

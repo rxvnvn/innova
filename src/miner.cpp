@@ -5,6 +5,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "miner.h"
+#include "base58.h"   // CBitcoinAddress for -miningaddress validation
 #include "kernel.h"
 #include "collateralnode.h"
 #include "blockindex_authoritative_live.h"
@@ -30,6 +31,69 @@ using namespace std;
 //
 
 extern unsigned int nMinerSleep;
+
+//////////////////////////////////////////////////////////////////////////////
+//
+// Fixed PoW mining payout (-miningaddress)
+//
+// Written ONCE during init (before the miner controller, the generate RPC and
+// getblocktemplate can construct a template) and only ever read afterwards, so
+// no runtime locking is needed. Empty == option unset == legacy keypool path.
+CScript sMinerFixedPayoutScript;
+
+bool ParseMiningPayoutAddress(const std::string& strAddress, std::string& strError)
+{
+    sMinerFixedPayoutScript.clear();
+    if (strAddress.empty())
+        return true; // option unset: clear state, legacy behaviour
+
+    CBitcoinAddress address;
+    if (!address.SetString(strAddress) || !address.IsValid())
+    {
+        // Covers: not valid base58, bad checksum payload, unknown version
+        // bytes, size != 20, and version bytes of a FOREIGN NETWORK (the
+        // built-in CBitcoinAddress::IsValid() checks fExpectTestNet==fTestNet;
+        // regtest runs with the mainnet address prefixes).
+        strError = strprintf("Invalid -miningaddress=%s : not a valid address on this network\n",
+                             strAddress.c_str());
+        return false;
+    }
+
+    CTxDestination dest = address.Get();
+    if (dest.type() == typeid(CNoDestination))
+    {
+        strError = strprintf("Invalid -miningaddress=%s : unsupported destination type\n",
+                             strAddress.c_str());
+        return false;
+    }
+
+    sMinerFixedPayoutScript.SetDestination(dest);
+    if (sMinerFixedPayoutScript.empty())
+    {
+        strError = strprintf("Invalid -miningaddress=%s : could not build scriptPubKey\n",
+                             strAddress.c_str());
+        return false;
+    }
+
+    printf("Using fixed PoW mining payout address %s (-miningaddress); keypool is NOT used by the miner\n",
+           strAddress.c_str());
+    return true;
+}
+
+bool ValidateMiningPayoutOption(bool fOptionSet, const std::string& strAddress, std::string& strError)
+{
+    if (!fOptionSet)
+        return ParseMiningPayoutAddress(std::string(), strError);
+    if (strAddress.empty())
+    {
+        sMinerFixedPayoutScript.clear();
+        strError = "Invalid -miningaddress : empty address\n";
+        return false;
+    }
+    return ParseMiningPayoutAddress(strAddress, strError);
+}
+
+//////////////////////////////////////////////////////////////////////////////
 
 int static FormatHashBlocks(void* pbuffer, unsigned int len)
 {
@@ -237,12 +301,23 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees,
 
     if (!fProofOfStake)
     {
-        CReserveKey localReserveKey(pwallet);
-        CReserveKey* reservekey = pReserveKey ? pReserveKey : &localReserveKey;
-        CPubKey pubkey;
-        if (!reservekey->GetReservedKey(pubkey))
-            return NULL;
-        txNew.vout[0].scriptPubKey.SetDestination(pubkey.GetID());
+        if (!sMinerFixedPayoutScript.empty())
+        {
+            // -miningaddress: the operator provided the payout
+            // destination, so the script is used verbatim and NO keypool key
+            // is reserved. Only vout[0] (the miner's share) is affected;
+            // collateral-node payments appended later keep their own outputs.
+            txNew.vout[0].scriptPubKey = sMinerFixedPayoutScript;
+        }
+        else
+        {
+            CReserveKey localReserveKey(pwallet);
+            CReserveKey* reservekey = pReserveKey ? pReserveKey : &localReserveKey;
+            CPubKey pubkey;
+            if (!reservekey->GetReservedKey(pubkey))
+                return NULL;
+            txNew.vout[0].scriptPubKey.SetDestination(pubkey.GetID());
+        }
     }
     else
     {
@@ -1050,11 +1125,21 @@ void RunCPUMinerWorker(CCPUMinerController& controller, CWallet* pwallet,
         }
 
         CPUMiningWorkIdentity identityBefore = CaptureCurrentCPUMiningWorkIdentity();
-        CReserveKey reservekey(pwallet);
-        std::unique_ptr<CBlock> pblock(CreateNewBlock(pwallet, false, NULL, &reservekey));
+        // -miningaddress: with a fixed external payout script the
+        // coinbase pays that script and no local key is reserved, so the
+        // worker never creates a CReserveKey for it. Without the option the
+        // legacy CReserveKey path is unchanged.
+        std::unique_ptr<CReserveKey> reservekey;
+        CReserveKey* pReserve = NULL;
+        if (sMinerFixedPayoutScript.empty())
+        {
+            reservekey.reset(new CReserveKey(pwallet));
+            pReserve = reservekey.get();
+        }
+        std::unique_ptr<CBlock> pblock(CreateNewBlock(pwallet, false, NULL, pReserve));
         if (!pblock.get())
         {
-            reservekey.ReturnKey();
+            if (reservekey) reservekey->ReturnKey();
             // WALLET-RCA-1207: this branch is taken on every pass while the cause
             // persists (e.g. a degraded wallet: "CreateNewBlock(): wallet is
             // degraded"). With 8 workers and a 1 s pause it wrote ~8 lines/s —
@@ -1084,7 +1169,7 @@ void RunCPUMinerWorker(CCPUMinerController& controller, CWallet* pwallet,
         if (!CPUMiningWorkIdentityMatches(identityBefore, identityAfter, true) ||
             !CPUMiningBlockMatchesWorkIdentity(*pblock, identityAfter))
         {
-            reservekey.ReturnKey();
+            if (reservekey) reservekey->ReturnKey();
             controller.NotePaused(nWorkerId, CCPUMinerController::PAUSE_WORK_REBUILD);
             controller.WaitForStop(nSessionId, 50);
             continue;
@@ -1113,7 +1198,7 @@ void RunCPUMinerWorker(CCPUMinerController& controller, CWallet* pwallet,
 
         if (!fPrepared || !IsCPUMiningWorkCurrent(workIdentity, false))
         {
-            reservekey.ReturnKey();
+            if (reservekey) reservekey->ReturnKey();
             controller.NotePaused(nWorkerId, CCPUMinerController::PAUSE_WORK_REBUILD);
             controller.WaitForStop(nSessionId, 50);
             continue;
@@ -1241,16 +1326,17 @@ void RunCPUMinerWorker(CCPUMinerController& controller, CWallet* pwallet,
 
         if (fAccepted)
         {
+            if (reservekey)
             {
                 LOCK(pwallet->cs_wallet);
-                reservekey.KeepKey();
+                reservekey->KeepKey();
             }
             printf("CPUMiner[%u]: Block accepted at height %d\n",
                    nWorkerId, workIdentity.nHeight);
         }
         else
         {
-            reservekey.ReturnKey();
+            if (reservekey) reservekey->ReturnKey();
             if (fBlockFound)
                 printf("CPUMiner[%u]: Found block was stale or rejected\n", nWorkerId);
         }
@@ -1417,9 +1503,9 @@ void CCPUMinerController::SetState(State state)
 
 bool CCPUMinerController::Start(CWallet* pwallet, int nThreads, std::string& strError)
 {
-    if (!pwallet)
+    if (!pwallet && sMinerFixedPayoutScript.empty())
     {
-        strError = "CPU mining requires a wallet";
+        strError = "CPU mining requires a wallet or -miningaddress";
         return false;
     }
     if (nThreads < 1)
@@ -1926,9 +2012,9 @@ CPUMiningApplyResult ApplyCPUMiningRequest(CWallet* pwallet, bool fEnable, int n
         return r;
     }
 
-    if (pwallet == NULL)
+    if (pwallet == NULL && sMinerFixedPayoutScript.empty())
     {
-        r.error = "CPU mining requires a loaded wallet";
+        r.error = "CPU mining requires a loaded wallet or -miningaddress";
         return r;
     }
 

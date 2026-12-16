@@ -714,6 +714,7 @@ std::string HelpMessage()
         "  -alertnotify=<cmd>     " + _("Execute command when a relevant alert is received (%s in cmd is replaced by message)") + "\n" +
         "  -upgradewallet         " + _("Upgrade wallet to latest format") + "\n" +
         "  -keypool=<n>           " + _("Set key pool size to <n> (default: 100)") + "\n" +
+        "  -miningaddress=<addr>  " + _("Have PoW mining pay the block reward to this address instead of a keypool key (address may be external; invalid address aborts startup)") + "\n" +
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
         "  -rescanfull            " + _("With -rescan, ignore the wallet birthday and scan the whole chain (recovers keys imported with a later timestamp)") + "\n" +
         "  -zapwallettxes         " + _("Clear list of wallet transactions (diagnostic tool; implies -rescan)") + "\n" +
@@ -932,6 +933,20 @@ static bool AppInit2WithOutcome(bool& cleanExit)
         SoftSetBoolArg("-dnsseed", false);
         SoftSetBoolArg("-onionseed", false);
         SoftSetBoolArg("-listen", true);
+    }
+
+    // Optional fixed PoW mining payout (-miningaddress): validate ONCE here,
+    // after the network flags are known and before any miner/template consumer
+    // can run, and fail closed. An invalid, empty or foreign-network address
+    // must abort startup rather than silently falling back to a generated
+    // keypool key (the legacy path). With the option absent, nothing changes.
+    {
+        std::string strMiningAddressError;
+        const bool fMiningAddressSet = mapArgs.count("-miningaddress") > 0;
+        const std::string strMiningAddress = fMiningAddressSet ? mapArgs["-miningaddress"]
+                                                                : std::string();
+        if (!ValidateMiningPayoutOption(fMiningAddressSet, strMiningAddress, strMiningAddressError))
+            return InitError(strMiningAddressError);
     }
 
     fCNLock = GetBoolArg("-cnconflock");
