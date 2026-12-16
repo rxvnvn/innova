@@ -2371,6 +2371,23 @@ void CWallet::AvailableCoins(vector<COutput>& vCoins, bool fOnlyConfirmed, const
             if (!pcoin->IsFinal())
                 continue;
 
+            // Avoid resolving main-chain depth for a wallet transaction that has
+            // no unspent/owned/selectable output. Conditions below mirror the
+            // candidate predicates of the push loop.
+            bool fHasCandidate = false;
+            for (unsigned int i = 0; i < pcoin->vout.size(); i++) {
+                isminetype mine = IsMine(pcoin->vout[i]);
+                if (!(pcoin->IsSpent(i)) && mine != MINE_NO &&
+                    !IsLockedCoin((*it).first, i) && pcoin->vout[i].nValue >= nMinimumInputValue &&
+                    (!coinControl || !coinControl->HasSelected() || coinControl->IsSelected((*it).first, i)))
+                {
+                    fHasCandidate = true;
+                    break;
+                }
+            }
+            if (!fHasCandidate)
+                continue;
+
             // ONE by-value depth resolution per wallet tx for this pass.
             // IsTrusted()/GetBlocksToMaturity()/COutput all reuse it; they used
             // to resolve the same hash up to three more times each, which on a
@@ -3448,6 +3465,50 @@ private:
 };
 }
 
+// Conservative upper bound on the final signed transaction size for P2PKH
+// inputs, allowing the fee to be computed before the first signature and
+// avoiding a second full signing pass on a fee retry. Returns false for any
+// input whose maximum scriptSig size is not provable here; callers then keep
+// the retry path unchanged.
+static bool EstimateMaxSignedTxSize(CWallet& wallet, const CWalletTx& wtx,
+                                    const std::set<std::pair<const CWalletTx*, unsigned int> >& setCoins,
+                                    unsigned int* outBytes)
+{
+    unsigned int base = ::GetSerializeSize(*(const CTransaction*)&wtx, SER_NETWORK, PROTOCOL_VERSION);
+    unsigned int extra = 0;
+    BOOST_FOREACH(const PAIRTYPE(const CWalletTx*, unsigned int)& coin, setCoins)
+    {
+        if (coin.second >= coin.first->vout.size()) return false;
+        const CScript& spk = coin.first->vout[coin.second].scriptPubKey;
+        if (spk.size() != 25 ||
+            spk[0] != OP_DUP || spk[1] != OP_HASH160 || spk[2] != 0x14 ||
+            spk[23] != OP_EQUALVERIFY || spk[24] != OP_CHECKSIG)
+            return false;
+        CTxDestination dest;
+        if (!ExtractDestination(spk, dest)) return false;
+        const CKeyID* keyid = boost::get<CKeyID>(&dest);
+        if (!keyid) return false;
+        // Pubkey size only: use the stored key's compressed flag (no EC multiplication
+        // per input). Fall back to GetPubKey if the key is not directly readable (e.g.
+        // a locked encrypted wallet); never guess the size.
+        unsigned int pubSize = 0;
+        CKey key;
+        if (wallet.GetKey(*keyid, key))
+            pubSize = key.IsCompressed() ? 33 : 65;
+        else {
+            CPubKey pub;
+            if (!wallet.GetPubKey(*keyid, pub)) return false;
+            pubSize = pub.size();
+        }
+        if (pubSize != 33 && pubSize != 65) return false;
+        // DER signature max is 72 bytes + 1 sighash byte; push tag + pubkey push.
+        const unsigned int scriptLen = 1 + 73 + 1 + pubSize;
+        extra += scriptLen; // empty scriptSig is 1 byte; max is 1+scriptLen
+    }
+    *outBytes = base + extra;
+    return true;
+}
+
 bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, CWalletTx& wtxNew, CReserveKey& reservekey, int64_t& nFeeRet, int32_t& nChangePos, const CCoinControl* coinControl, const CScript* scriptChangeOverride, std::string* strFailReasonOut)
 {
     std::string strLocalFailReason;
@@ -3647,8 +3708,9 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
                             position--;
                         };
                     };
+                    const int32_t nChangeIndex = std::distance(wtxNew.vout.begin(), position);
                     wtxNew.vout.insert(position, CTxOut(nChange, scriptChange));
-                    nChangePos = std::distance(wtxNew.vout.begin(), position);
+                    nChangePos = nChangeIndex;
                 }
                 else
                     reservekey.ReturnKey();
@@ -3656,6 +3718,41 @@ bool CWallet::CreateTransaction(const vector<pair<CScript, int64_t> >& vecSend, 
                 // Fill vin
                 BOOST_FOREACH(const PAIRTYPE(const CWalletTx*,unsigned int)& coin, setCoins)
                     wtxNew.vin.push_back(CTxIn(coin.first->GetHash(),coin.second));
+
+                // First attempt only: compute a conservative signed-size fee
+                // before signing so the common P2PKH case does not need a second
+                // full signing pass. Unsupported scripts fall through to the
+                // unchanged fee-retry check below.
+                if (nAttempts == 1)
+                {
+                    unsigned int nEstBytes = 0;
+                    if (EstimateMaxSignedTxSize(*this, wtxNew, setCoins, &nEstBytes))
+                    {
+                        int64_t nEstPay = nTransactionFee * (1 + (int64_t)nEstBytes / 1000);
+                        int64_t nEstMin = wtxNew.GetMinFee(1, GMF_SEND, nEstBytes);
+                        int64_t nEstFee = max(nEstPay, nEstMin);
+                        txlat::Mark("fee_estimate", (int64_t)nEstBytes, nEstFee);
+                        if (nEstFee > nFeeRet)
+                        {
+                            int64_t nNeed = nEstFee - nFeeRet;
+                            if (nChange > nNeed)
+                            {
+                                if (nChangePos < 0 || (size_t)nChangePos >= wtxNew.vout.size())
+                                {
+                                    strFailReason = _("Change output position invalid");
+                                    return false;
+                                }
+                                nChange -= nNeed;
+                                nFeeRet = nEstFee;
+                                wtxNew.vout[nChangePos].nValue = nChange;
+                            }
+                            // If change cannot absorb this conservative estimate,
+                            // keep the historical post-signing fee check and
+                            // retry path rather than forcing a larger fee before
+                            // signing (preserves exact-spend/coin-control sends).
+                        }
+                    }
+                }
 
                 // Sign
                 int nIn = 0;
@@ -5148,17 +5245,27 @@ string CWallet::SendMoneyToDestination(const CTxDestination& address, int64_t nV
     // Check amount
     if (nValue <= 0)
         return _("Invalid amount");
-    if (nValue + nTransactionFee > GetBalance())
-        return _("Insufficient funds");
 
+    // Do not walk the whole wallet with GetBalance() before CreateTransaction():
+    // CreateTransaction() already resolves spendable coins and fails closed when
+    // funds are insufficient.  Only a rejected operation below re-checks balance
+    // to preserve the historical error text.  A malformed narration keeps its
+    // historical error precedence (balance check first, then narration).
     if (sNarr.length() > 24)
+    {
+        if (nValue + nTransactionFee > GetBalance())
+            return _("Insufficient funds");
         return _("Narration must be 24 characters or less.");
+    }
 
     // Parse Bitcoin address
     CScript scriptPubKey;
     scriptPubKey.SetDestination(address);
 
-    return SendMoney(scriptPubKey, nValue, sNarr, wtxNew, fAskFee);
+    std::string strError = SendMoney(scriptPubKey, nValue, sNarr, wtxNew, fAskFee);
+    if (!strError.empty() && nValue + nTransactionFee > GetBalance())
+        return _("Insufficient funds");
+    return strError;
 }
 
 int64_t CWallet::GetTotalValue(std::vector<CTxIn> vCoins) {
