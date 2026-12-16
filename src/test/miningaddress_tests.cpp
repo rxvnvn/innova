@@ -1,0 +1,277 @@
+// Copyright (c) 2026 The Innova developers
+// Distributed under the MIT/X11 software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <boost/test/unit_test.hpp>
+
+#include "miner.h"
+#include "base58.h"
+#include "uint256.h"
+#include "test/atomicreorg_fixture.h"
+
+extern CWallet* pwalletMain;
+
+/**
+ * Focused coverage for the optional fixed PoW mining payout
+ * (-miningaddress -> sMinerFixedPayoutScript):
+ *   - valid address on the CURRENT network installs exactly the P2PKH script
+ *     that the miner would use verbatim (CreateNewBlock uses this script);
+ *   - invalid base58 / bad payload fails closed (no silent fallback);
+ *   - a FOREIGN-NETWORK address fails closed;
+ *   - P2SH destinations install the P2SH script;
+ *   - the empty string clears the script (legacy reserve-key path restored).
+ */
+
+struct MiningPayoutRAII
+{
+    CScript saved;
+    bool savedTestNet;
+
+    MiningPayoutRAII() : savedTestNet(fTestNet)
+    {
+        saved = sMinerFixedPayoutScript;
+        sMinerFixedPayoutScript.clear();
+        fTestNet = GetBoolArg("-regtest"); // regtest uses mainnet address prefixes
+    }
+    ~MiningPayoutRAII()
+    {
+        sMinerFixedPayoutScript = saved;
+        fTestNet = savedTestNet;
+    }
+};
+
+BOOST_FIXTURE_TEST_SUITE(miningaddress_tests, MiningPayoutRAII)
+
+/** Deterministic valid address on the CURRENT network prefixes. */
+static std::string MakeNetworkAddress(const unsigned char seed)
+{
+    CBitcoinAddress addr;
+    BOOST_CHECK(addr.Set(CKeyID(uint160(seed))));
+    return addr.ToString();
+}
+
+BOOST_AUTO_TEST_CASE(parse_valid_installs_p2pkh_script)
+{
+    CBitcoinAddress source;
+    BOOST_CHECK(source.Set(CKeyID(uint160(0xAA))));
+    std::string strAddr = source.ToString();
+
+    CScript expect;
+    expect.SetDestination(source.Get());
+
+    std::string strError;
+    BOOST_CHECK(ParseMiningPayoutAddress(strAddr, strError));
+    BOOST_CHECK_MESSAGE(strError.empty(), "no error expected, got: " << strError);
+    BOOST_CHECK(!sMinerFixedPayoutScript.empty());
+    BOOST_CHECK(sMinerFixedPayoutScript == expect);
+}
+
+BOOST_AUTO_TEST_CASE(parse_empty_string_clears_script)
+{
+    std::string strAddr1 = MakeNetworkAddress(0x01);
+    std::string strError;
+    BOOST_CHECK(ParseMiningPayoutAddress(strAddr1, strError));
+    BOOST_CHECK(!sMinerFixedPayoutScript.empty());
+
+    BOOST_CHECK(ParseMiningPayoutAddress("", strError));
+    BOOST_CHECK_MESSAGE(strError.empty(), "no error expected, got: " << strError);
+    BOOST_CHECK(sMinerFixedPayoutScript.empty());
+}
+
+BOOST_AUTO_TEST_CASE(invalid_base58_fails_closed)
+{
+    std::string strError;
+    BOOST_CHECK(!ParseMiningPayoutAddress(",this is not base58", strError));
+    BOOST_CHECK_MESSAGE(!strError.empty(), "an error must be reported");
+    BOOST_CHECK(sMinerFixedPayoutScript.empty());
+}
+
+BOOST_AUTO_TEST_CASE(bad_checksum_fails_closed)
+{
+    // Take a valid address and corrupt one interior character: because the
+    // string is checksummed, any altered character yields a different
+    // payload+checksum pair and must be rejected.
+    std::string strAddr = MakeNetworkAddress(0x22);
+    std::string corrupted = strAddr;
+    corrupted[3] = (corrupted[3] == '9' ? '8' : '9');
+
+    std::string strError;
+    BOOST_CHECK(!ParseMiningPayoutAddress(corrupted, strError));
+    BOOST_CHECK_MESSAGE(!strError.empty(), "an error must be reported");
+    BOOST_CHECK(sMinerFixedPayoutScript.empty());
+}
+
+BOOST_AUTO_TEST_CASE(foreign_network_fails_closed)
+{
+    // Mainnet-format address must be rejected while the node runs with the
+    // testnet prefix, and vice versa (Innova: regtest shares mainnnet
+    // prefixes; testnet has its own version bytes).
+    bool fOriginalTestNet = fTestNet;
+    fTestNet = false;
+    std::string strMain = MakeNetworkAddress(0x33);
+    fTestNet = true;
+    std::string strError;
+    BOOST_CHECK(!ParseMiningPayoutAddress(strMain, strError));
+    BOOST_CHECK_MESSAGE(!strError.empty(), "an error must be reported");
+    BOOST_CHECK(sMinerFixedPayoutScript.empty());
+    fTestNet = fOriginalTestNet;
+}
+
+BOOST_AUTO_TEST_CASE(p2sh_destination_installs_script)
+{
+    CBitcoinAddress scriptAddr;
+    BOOST_CHECK(scriptAddr.Set(CScriptID(uint160(0x5B))));
+    std::string strAddr = scriptAddr.ToString();
+
+    CScript expect;
+    expect.SetDestination(scriptAddr.Get());
+
+    std::string strError;
+    BOOST_CHECK(ParseMiningPayoutAddress(strAddr, strError));
+    BOOST_CHECK_MESSAGE(strError.empty(), "no error expected, got: " << strError);
+    BOOST_CHECK(sMinerFixedPayoutScript == expect);
+}
+
+BOOST_AUTO_TEST_CASE(coldstake_address_installs_p2pkh_script)
+{
+    // A cold-staking encoding carries an ordinary CKeyID; the payout is still
+    // the P2PKH script for that key, exactly as CBitcoinAddress::Get() reports.
+    CBitcoinAddress source;
+    BOOST_CHECK(source.SetStaking(CKeyID(uint160(0x6C))));
+    std::string strAddr = source.ToString();
+
+    CScript expect;
+    expect.SetDestination(source.Get());
+
+    std::string strError;
+    BOOST_CHECK(ParseMiningPayoutAddress(strAddr, strError));
+    BOOST_CHECK_MESSAGE(strError.empty(), "no error expected, got: " << strError);
+    BOOST_CHECK(sMinerFixedPayoutScript == expect);
+}
+
+BOOST_AUTO_TEST_CASE(controller_null_wallet_requires_fixed_address)
+{
+    std::string strError;
+    CCPUMinerController controller(
+        [](CCPUMinerController& c, CWallet*, unsigned int, unsigned int, uint64_t sessionId) {
+            while (!c.WaitForStop(sessionId, 10))
+            {
+            }
+        });
+
+    BOOST_CHECK(!controller.Start(NULL, 1, strError));
+    BOOST_CHECK_MESSAGE(!strError.empty(), "an error must be reported");
+    BOOST_CHECK_EQUAL(controller.GetStatus().activeThreads, 0);
+
+    // With a fixed payout script the coinbase needs no local key, so the CPU
+    // miner may start without a wallet.
+    std::string strAddr = MakeNetworkAddress(0x41);
+    BOOST_REQUIRE(ParseMiningPayoutAddress(strAddr, strError));
+    strError.clear();
+    BOOST_REQUIRE(controller.Start(NULL, 1, strError));
+    BOOST_CHECK(controller.GetStatus().running);
+    controller.Stop();
+    BOOST_CHECK_EQUAL(controller.GetStatus().activeThreads, 0);
+}
+
+BOOST_AUTO_TEST_CASE(external_coinbase_not_added_to_wallet)
+{
+    std::string strAddr = MakeNetworkAddress(0x55);
+    std::string strError;
+    BOOST_REQUIRE(ParseMiningPayoutAddress(strAddr, strError));
+    const CScript externalScript = sMinerFixedPayoutScript;
+
+    CTransaction coinbase;
+    coinbase.nVersion = 1;
+    coinbase.vin.resize(1);
+    coinbase.vin[0].prevout.SetNull();
+    coinbase.vin[0].scriptSig = CScript() << 1 << 0;
+    coinbase.vout.resize(1);
+    coinbase.vout[0].nValue = COIN;
+    coinbase.vout[0].scriptPubKey = externalScript;
+
+    CBlock block;
+    block.nVersion = CBlock::CURRENT_VERSION;
+    block.nTime = 1234567890;
+    block.nBits = 0x1e0fffff;
+    block.vtx.push_back(coinbase);
+
+    size_t nWalletBefore;
+    size_t nKeyPoolBefore;
+    {
+        LOCK(pwalletMain->cs_wallet);
+        nWalletBefore = pwalletMain->mapWallet.size();
+        nKeyPoolBefore = pwalletMain->setKeyPool.size();
+    }
+
+    bool fAdded = true;
+    {
+        LOCK(cs_main);
+        fAdded = pwalletMain->AddToWalletIfInvolvingMe(coinbase, &block, true);
+    }
+
+    BOOST_CHECK(!fAdded);
+    {
+        LOCK(pwalletMain->cs_wallet);
+        BOOST_CHECK_EQUAL(pwalletMain->mapWallet.size(), nWalletBefore);
+        BOOST_CHECK_EQUAL(pwalletMain->setKeyPool.size(), nKeyPoolBefore);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(createblock_pays_fixed_script_without_touching_wallet)
+{
+    atomictest::ArmedStoreFixture armedStore;
+    BOOST_REQUIRE_MESSAGE(armedStore.armed, armedStore.err);
+
+    std::string strAddr = MakeNetworkAddress(0x66);
+    std::string strError;
+    BOOST_REQUIRE(ParseMiningPayoutAddress(strAddr, strError));
+    const CScript fixedScript = sMinerFixedPayoutScript;
+
+    size_t nWalletBefore;
+    size_t nKeyPoolBefore;
+    {
+        LOCK(pwalletMain->cs_wallet);
+        nWalletBefore = pwalletMain->mapWallet.size();
+        nKeyPoolBefore = pwalletMain->setKeyPool.size();
+    }
+
+    std::unique_ptr<CBlock> pblock(CreateNewBlock(pwalletMain, false, NULL, NULL));
+    BOOST_REQUIRE(pblock.get() != NULL);
+    BOOST_REQUIRE(!pblock->vtx.empty());
+    BOOST_CHECK(pblock->vtx[0].IsCoinBase());
+    BOOST_REQUIRE(!pblock->vtx[0].vout.empty());
+    BOOST_CHECK(pblock->vtx[0].vout[0].scriptPubKey == fixedScript);
+
+    {
+        LOCK(pwalletMain->cs_wallet);
+        BOOST_CHECK_EQUAL(pwalletMain->mapWallet.size(), nWalletBefore);
+        BOOST_CHECK_EQUAL(pwalletMain->setKeyPool.size(), nKeyPoolBefore);
+    }
+
+    // The wallet-side filter used by SyncWithWallets must ignore a coinbase
+    // paying an address that does not belong to this wallet.
+    bool fAdded = true;
+    {
+        LOCK(cs_main);
+        fAdded = pwalletMain->AddToWalletIfInvolvingMe(pblock->vtx[0], pblock.get(), true);
+    }
+    BOOST_CHECK(!fAdded);
+    {
+        LOCK(pwalletMain->cs_wallet);
+        BOOST_CHECK_EQUAL(pwalletMain->mapWallet.size(), nWalletBefore);
+        BOOST_CHECK_EQUAL(pwalletMain->setKeyPool.size(), nKeyPoolBefore);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(explicit_empty_option_fails_closed)
+{
+    std::string strError;
+    BOOST_CHECK(!ValidateMiningPayoutOption(true, "", strError));
+    BOOST_CHECK(sMinerFixedPayoutScript.empty());
+    BOOST_CHECK(!strError.empty());
+    BOOST_CHECK(ValidateMiningPayoutOption(false, "", strError));
+    BOOST_CHECK(sMinerFixedPayoutScript.empty());
+}
+
+BOOST_AUTO_TEST_SUITE_END()

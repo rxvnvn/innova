@@ -74,6 +74,7 @@ set(INNOVA_TEST_SOURCES
     "${CMAKE_SOURCE_DIR}/src/test/wallet_commit_batch_tests.cpp"
     "${CMAKE_SOURCE_DIR}/src/test/cold_hot_seam_tests.cpp"
     "${CMAKE_SOURCE_DIR}/src/test/cpu_mining_tests.cpp"
+    "${CMAKE_SOURCE_DIR}/src/test/miningaddress_tests.cpp"
     "${CMAKE_SOURCE_DIR}/src/test/crc32c_sse_tests.cpp"
     "${CMAKE_SOURCE_DIR}/src/test/d1_s0_archive_guard_tests.cpp"
     "${CMAKE_SOURCE_DIR}/src/test/d1_s0_f1_archive_enumeration_tests.cpp"

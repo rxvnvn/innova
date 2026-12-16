@@ -434,7 +434,10 @@ Value getblocktemplate(const Array& params, bool fHelp)
     if (IsInitialBlockDownload())
         throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD, "Innova is downloading blocks...");
 
-    static CReserveKey reservekey(pwalletMain);
+    // getblocktemplate does not create a reserve key itself. With
+    // -miningaddress the template pays the external script; otherwise
+    // CreateNewBlock's legacy branch reserves a keypool key from pwalletMain,
+    // so the getblocktemplate contract is unchanged.
 
     // Update block
     static unsigned int nTransactionsUpdatedLast;
