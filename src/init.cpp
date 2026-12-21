@@ -960,7 +960,7 @@ static bool AppInit2WithOutcome(bool& cleanExit)
 #endif
         static const char* kWalletOnlyOpts[] = {
             "-zapwallettxes", "-rescan", "-rescanfull", "-upgradewallet", "-salvagewallet",
-            "-wallet", "-keypool", "-spv", "-hybridspv", "-collateralnodeprivkey",
+            "-wallet", "-keypool", "-detachdb", "-spv", "-hybridspv", "-collateralnodeprivkey",
             "-collateralnodepaymentskey", NULL
         };
         for (int i = 0; kWalletOnlyOpts[i] != NULL; ++i)

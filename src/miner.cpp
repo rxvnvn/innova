@@ -311,6 +311,14 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees,
         }
         else
         {
+            // Fail closed: a PoW template needs either a loaded wallet or the fixed
+            // -miningaddress payout script. Without both, never construct a reserve key
+            // from a NULL wallet.
+            if (pwallet == NULL)
+            {
+                printf("CreateNewBlock: ERROR: no wallet and no -miningaddress fixed payout script\n");
+                return NULL;
+            }
             CReserveKey localReserveKey(pwallet);
             CReserveKey* reservekey = pReserveKey ? pReserveKey : &localReserveKey;
             CPubKey pubkey;

@@ -432,6 +432,10 @@ Value getblocktemplate(const Array& params, bool fHelp)
     if (strMode != "template")
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid mode");
 
+    if (pwalletMain == NULL && sMinerFixedPayoutScript.empty())
+        throw JSONRPCError(RPC_MISC_ERROR,
+            "Wallet is disabled (-disablewallet): getblocktemplate requires -miningaddress");
+
     if (vNodes.empty())
         throw JSONRPCError(RPC_CLIENT_NOT_CONNECTED, "Innova is not connected!");
 
