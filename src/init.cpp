@@ -715,6 +715,7 @@ std::string HelpMessage()
         "  -upgradewallet         " + _("Upgrade wallet to latest format") + "\n" +
         "  -keypool=<n>           " + _("Set key pool size to <n> (default: 100)") + "\n" +
         "  -miningaddress=<addr>  " + _("Have PoW mining pay the block reward to this address instead of a keypool key (address may be external; invalid address aborts startup)") + "\n" +
+        "  -disablewallet        " + _("Run without a local wallet: wallet.dat is not created, opened or modified; wallet RPCs are disabled with a diagnostic; CPU mining requires -miningaddress") + "\n" +
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
         "  -rescanfull            " + _("With -rescan, ignore the wallet birthday and scan the whole chain (recovers keys imported with a later timestamp)") + "\n" +
         "  -zapwallettxes         " + _("Clear list of wallet transactions (diagnostic tool; implies -rescan)") + "\n" +
@@ -949,6 +950,37 @@ static bool AppInit2WithOutcome(bool& cleanExit)
             return InitError(strMiningAddressError);
     }
 
+    // -disablewallet: -disablewallet -- full node without the local wallet.
+    // Fail closed on wallet-only options and inconsistent mining configuration.
+    fDisableWallet = GetBoolArg("-disablewallet", false);
+    if (fDisableWallet)
+    {
+#if defined(QT_GUI)
+        return InitError(_("-disablewallet is supported by innovad (headless) only; the Qt GUI requires a local wallet"));
+#endif
+        static const char* kWalletOnlyOpts[] = {
+            "-zapwallettxes", "-rescan", "-rescanfull", "-upgradewallet", "-salvagewallet",
+            "-wallet", "-keypool", "-spv", "-hybridspv", "-collateralnodeprivkey",
+            "-collateralnodepaymentskey", NULL
+        };
+        for (int i = 0; kWalletOnlyOpts[i] != NULL; ++i)
+            if (mapArgs.count(kWalletOnlyOpts[i]))
+                return InitError(strprintf(_("-disablewallet cannot be combined with %s (wallet-only option)"), kWalletOnlyOpts[i]));
+        if (mapArgs.count("-staking") && GetBoolArg("-staking", true))
+            return InitError(_("-disablewallet disables proof-of-stake staking (it requires local keys); remove -staking=1"));
+        // -gen: only an explicit mining enable needs a payout address. Absence of -gen,
+        // -gen=0, stopping the miner and getgenerate must all work without a wallet.
+        {
+            const bool fGenPresent = mapArgs.count("-gen") > 0;
+            int nGenThreads = 0;
+            std::string strGenError;
+            const GenConfigParseResult genCfg =
+                ParseGenConfigValue(fGenPresent ? GetArg("-gen", "") : "", fGenPresent, &nGenThreads, &strGenError);
+            if (genCfg == GEN_CONFIG_ENABLED && sMinerFixedPayoutScript.empty())
+                return InitError(_("-disablewallet requires -miningaddress=<address> to enable CPU mining (-gen)"));
+        }
+    }
+
     fCNLock = GetBoolArg("-cnconflock");
 
 
@@ -1089,7 +1121,8 @@ static bool AppInit2WithOutcome(bool& cleanExit)
         }
     }
 
-    bitdb.SetDetach(GetBoolArg("-detachdb", false));
+    if (!fDisableWallet)
+        bitdb.SetDetach(GetBoolArg("-detachdb", false));
 
 #if !defined(WIN32) && !defined(QT_GUI)
     fDaemon = GetBoolArg("-daemon");
@@ -1263,6 +1296,12 @@ static bool AppInit2WithOutcome(bool& cleanExit)
 
     uiInterface.InitMessage(_("Verifying database integrity..."));
 
+    if (fDisableWallet)
+    {
+        printf("Wallet disabled (-disablewallet): wallet database step skipped; wallet.dat is not opened or modified\n");
+    }
+    else
+    {
     if (!bitdb.Open(GetDataDir()))
     {
         string msg = strprintf(_("Error initializing database environment %s!"
@@ -1293,6 +1332,7 @@ static bool AppInit2WithOutcome(bool& cleanExit)
         if (r == CDBEnv::RECOVER_FAIL)
             return InitError(_("wallet.dat corrupt, salvage failed"));
     };
+    } // !fDisableWallet
 
     // ********************************************************* Step 6: network initialization
 
@@ -1490,7 +1530,7 @@ static bool AppInit2WithOutcome(bool& cleanExit)
 
     // ********************************************************* Step 7: load blockchain
 
-    if (!bitdb.Open(GetDataDir()))
+    if (!fDisableWallet && !bitdb.Open(GetDataDir()))
     {
         string msg = strprintf(_("Error initializing database environment %s!"
                                  " To recover, BACKUP THAT DIRECTORY, then remove"
@@ -1906,6 +1946,15 @@ authoritative_startup_ready:
 
     // ********************************************************* Step 8: load wallet
 
+    if (fDisableWallet)
+    {
+        printf("Wallet disabled (-disablewallet): skipping wallet load; wallet.dat is not created, opened or modified\n");
+        StartupTrace("wallet_disabled");
+        if (!collateralnodeConfig.getEntries().empty())
+            return InitError(_("-disablewallet cannot run collateralnode features configured in collateralnode.conf"));
+    }
+    else
+    {
     // S2.0 BI-V2 authoritative startup: the block-index startup (Step 7) is
     if (GetBoolArg("-zapwallettxes", false)) {
         uiInterface.InitMessage(_("Zapping all transactions from INN wallet..."));
@@ -2083,6 +2132,7 @@ authoritative_startup_ready:
             pwalletMain->PopulateSPVUtxosFromWallet();
         }
     }
+    } // !fDisableWallet
 
     // Init Bloom Filters
     //pwalletMain->InitBloomFilter();
@@ -2618,7 +2668,8 @@ authoritative_startup_ready:
         }
     }
 
-    // Add any collateralnode.conf collateralnodes to the adrenaline nodes
+    // Add any collateralnode.conf collateralnodes to the adrenaline nodes (wallet DB; skipped when wallet is disabled)
+    if (!fDisableWallet)
     for (CCollateralnodeConfig::CCollateralnodeEntry mne : collateralnodeConfig.getEntries())
     {
         CAdrenalineNodeConfig c(mne.getAlias(), mne.getIp(), mne.getPrivKey(), mne.getTxHash(), mne.getOutputIndex());
@@ -2638,7 +2689,10 @@ authoritative_startup_ready:
     }
 
     //Threading still needs reworking
-    NewThread(ThreadCheckCollaTeralPool, NULL);
+    if (!fDisableWallet)
+        NewThread(ThreadCheckCollaTeralPool, NULL);
+    else
+        printf("Collateralnode pool thread disabled (-disablewallet)\n");
 
 
     // Candidate tip frontier: in normal production the frontier was built by
@@ -2658,9 +2712,13 @@ authoritative_startup_ready:
     //// debug print
     printf("mapBlockIndex.size() = %" PRIszu"\n",   mapBlockIndex.size());
     printf("nBestHeight = %d\n",            nBestHeight);
-    printf("setKeyPool.size() = %" PRIszu"\n",      pwalletMain->setKeyPool.size());
-    printf("mapWallet.size() = %" PRIszu"\n",       pwalletMain->mapWallet.size());
-    printf("mapAddressBook.size() = %" PRIszu"\n",  pwalletMain->mapAddressBook.size());
+    if (pwalletMain) {
+        printf("setKeyPool.size() = %" PRIszu"\n",      pwalletMain->setKeyPool.size());
+        printf("mapWallet.size() = %" PRIszu"\n",       pwalletMain->mapWallet.size());
+        printf("mapAddressBook.size() = %" PRIszu"\n",  pwalletMain->mapAddressBook.size());
+    } else {
+        printf("Wallet disabled (-disablewallet): setKeyPool/mapWallet/mapAddressBook not present\n");
+    }
 
     if (fDebug)
         printf("Debugging is Enabled.\n");

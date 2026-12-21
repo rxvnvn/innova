@@ -4,6 +4,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "init.h"
+#include "main.h"
 #include "util.h"
 #include "sync.h"
 #include "ui_interface.h"
@@ -1362,6 +1363,36 @@ void ThreadRPCServer3(void* parg)
     }
 }
 
+namespace {
+// -disablewallet: fail-closed RPC classification. Only methods that are
+// explicitly known to run without a local wallet (node/chain/network/mining plus the
+// wallet-aware handlers that were adapted for NULL wallet) are allowed; every other
+// method -- including any future unclassified one -- is refused with a diagnostic.
+bool IsWalletFreeRpcMethod(const std::string& strMethod)
+{
+    static const std::set<std::string> kWalletFree = {
+        // node / chain / network / utility
+        "help", "stop", "getbestblockhash", "getblockchaininfo", "getsupplystatus",
+        "getblockcount", "getcnvalidationstats", "getdbwaitstats", "getmemorydiagnostics",
+        "getblockindexv2info", "getconnectioncount", "getpeerinfo", "getaddednodeinfo",
+        "ping", "getnettotals", "disconnectnode", "getnetworkinfo", "addnode", "setban",
+        "listbanned", "clearbanned", "dumpbootstrap", "getdifficulty", "getsubsidy",
+        "getrawmempool", "getblock", "getblockheader", "setbestblockbyheight",
+        "invalidateblock", "reconsiderblock", "getblock_old", "getblockbynumber",
+        "getblockhash", "getrawtransaction", "createrawtransaction", "decoderawtransaction",
+        "decodescript", "signrawtransaction", "sendrawtransaction", "createmultisig",
+        "getcheckpoint", "makekeypair", "setdebug", "sendalert", "gettxout", "getspvinfo",
+        "getstakemodifiercheckpoints", "downloadbootstrap", "verifymessage", "settxfee",
+        "getibdmetrics",
+        // mining / CPU miner + getblocktemplate (require -miningaddress without a wallet)
+        "gen", "setgenerate", "getgenerate", "getblocktemplate", "submitblock",
+        // adapted to NULL wallet (wallet fields reported as explicitly disabled)
+        "getinfo", "getmininginfo", "validateaddress", "validatepubkey"
+    };
+    return kWalletFree.count(strMethod) > 0;
+}
+} // namespace
+
 json_spirit::Value CRPCTable::execute(
     const std::string &strMethod,
     const json_spirit::Array &params) const
@@ -1370,6 +1401,12 @@ json_spirit::Value CRPCTable::execute(
     if (!pcmd)
         throw JSONRPCError(
             RPC_METHOD_NOT_FOUND, "Method not found");
+
+    if (fDisableWallet && !IsWalletFreeRpcMethod(strMethod))
+        throw JSONRPCError(
+            RPC_MISC_ERROR,
+            strprintf("Wallet is disabled (-disablewallet): RPC method '%s' is not available without the local wallet",
+                      strMethod.c_str()));
 
     string strWarning = GetWarnings("rpc");
     if (strWarning != "" &&
@@ -1413,7 +1450,10 @@ json_spirit::Value CRPCTable::execute(
                 bool fRPCPerfHandlerStarted = false;
                 try
                 {
-                    LOCK2(cs_main, pwalletMain->cs_wallet);
+                    // -disablewallet: -disablewallet has no cs_wallet. A thread-local dummy keeps
+                    // the LOCK2 ordering/annotation contract without touching the wallet.
+                    static thread_local CCriticalSection cs_walletDisabled;
+                    LOCK2(cs_main, pwalletMain ? pwalletMain->cs_wallet : cs_walletDisabled);
                     lockDiagnostics.Acquired();
                     if (fRPCPerfTrace)
                         nRPCPerfLockMicros = RPCPerfTimeMicros() - nRPCPerfLockStart;

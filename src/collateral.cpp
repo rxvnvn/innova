@@ -98,6 +98,7 @@ int randomizeList (int i) { return (int)SecureRand((uint32_t)i); }
 // Recursively determine the rounds of a given input (How deep is the collateral chain for a given input)
 int GetInputCollateralNRounds(CTxIn in, int rounds)
 {
+    if (!pwalletMain) return -1; // -disablewallet: no local wallet -> collateral rounds unknown
     if(rounds >= 17) return rounds;
     if(rounds < 0 || rounds > 100) return rounds;
 

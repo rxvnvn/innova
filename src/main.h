@@ -440,6 +440,7 @@ extern bool fSPVHeadersOnly;
 extern int nSPVStartHeight;
 
 extern bool fHybridSPV;
+extern bool fDisableWallet;   // -disablewallet: node runs without a local wallet
 extern bool fSPVStakingEnabled;
 
 enum StakingMode {

@@ -1016,6 +1016,7 @@ bool fSPVHeadersOnly = false;
 int nSPVStartHeight = 0;
 
 bool fHybridSPV = false;
+bool fDisableWallet = false;   // walletless mode (-disablewallet)
 bool fSPVStakingEnabled = false;
 StakingMode nStakingMode = STAKE_TRANSPARENT;
 CCriticalSection cs_stakingMode;
@@ -3392,8 +3393,12 @@ bool Finalise()
     StopNode();
     bitdb.Flush(true);
     fs::remove(GetPidFile());
-    UnregisterWallet(pwalletMain);
-    delete pwalletMain;
+    if (pwalletMain)
+    {
+        UnregisterWallet(pwalletMain);
+        delete pwalletMain;
+        pwalletMain = NULL;
+    }
 
 
 

@@ -69,7 +69,8 @@ Value getmininginfo(const Array& params, bool fHelp)
 
     uint64_t nMinWeight = 0, nMaxWeight = 0, nWeight = 0;
     int64_t nSectionStart = fRPCPerfTrace ? RPCPerfTimeMicros() : 0;
-    pwalletMain->GetStakeWeight(*pwalletMain, nMinWeight, nMaxWeight, nWeight);
+    if (pwalletMain)
+        pwalletMain->GetStakeWeight(*pwalletMain, nMinWeight, nMaxWeight, nWeight);
     if (fRPCPerfTrace)
     {
         const int64_t nDuration = RPCPerfTimeMicros() - nSectionStart;
@@ -176,6 +177,9 @@ Value getstakinginfo(const Array& params, bool fHelp)
         throw runtime_error(
             "getstakinginfo\n"
             "Returns an object containing staking-related information.");
+
+    if (pwalletMain == NULL)
+        throw JSONRPCError(RPC_MISC_ERROR, "Wallet is disabled (-disablewallet): getstakinginfo requires the local wallet");
 
     // A degraded wallet cannot report trustworthy stake weight; refuse instead of
     // presenting numbers derived from a partially loaded wallet.

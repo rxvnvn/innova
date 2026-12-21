@@ -475,7 +475,11 @@ Value signrawtransaction(const Array& params, bool fHelp)
         }
     }
     else
+    {
+        if (pwalletMain == NULL)
+            throw JSONRPCError(RPC_MISC_ERROR, "Wallet is disabled (-disablewallet): signrawtransaction requires explicit privkeys");
         EnsureWalletIsUnlocked();
+    }
 
     const CKeyStore& keystore = (fGivenKeys ? tempKeystore : *pwalletMain);
 
@@ -618,6 +622,8 @@ Value createmultisig(const Array& params, bool fHelp)
                 throw runtime_error(
                     strprintf("%s does not refer to a key",ks.c_str()));
             CPubKey vchPubKey;
+            if (pwalletMain == NULL)
+                throw runtime_error("Wallet is disabled (-disablewallet): createmultisig requires hex public keys (wallet address lookup is unavailable)");
             if (!pwalletMain->GetPubKey(keyID, vchPubKey))
                 throw runtime_error(
                     strprintf("no full public key for address %s",ks.c_str()));

@@ -595,9 +595,10 @@ Value getinfo(const Array& params, bool fHelp)
     int64_t nSectionStart = RPCPerfTimeMicros(fRPCPerfTrace);
     // Degenerate wallet state must not be walked at all: stake weight is derived from
     // mapWallet and would either throw or report numbers from an incomplete view.
-    const bool fWalletDegradedForStatus = pwalletMain->IsWalletDegraded();
+    const bool fWalletEnabled = (pwalletMain != NULL);
+    const bool fWalletDegradedForStatus = fWalletEnabled ? pwalletMain->IsWalletDegraded() : false;
     uint64_t nMinWeight = 0, nMaxWeight = 0, nWeight = 0;
-    if (!fWalletDegradedForStatus)
+    if (fWalletEnabled && !fWalletDegradedForStatus)
         pwalletMain->GetStakeWeight(*pwalletMain, nMinWeight, nMaxWeight, nWeight);
     int64_t nSectionMicros = RPCPerfTimeMicros(fRPCPerfTrace) - nSectionStart;
     nMeasuredMicros += nSectionMicros;
@@ -624,7 +625,10 @@ Value getinfo(const Array& params, bool fHelp)
     obj.push_back(Pair("buildcommit",    CLIENT_BUILD_COMMIT));
     obj.push_back(Pair("builddirty",     CLIENT_BUILD_DIRTY));
     obj.push_back(Pair("protocolversion",(int)PROTOCOL_VERSION));
-    obj.push_back(Pair("walletversion", pwalletMain->GetVersion()));
+    if (fWalletEnabled)
+        obj.push_back(Pair("walletversion", pwalletMain->GetVersion()));
+    else
+        obj.push_back(Pair("walletversion", Value()));
 
     // P1 (getinfo I/O amplification): ONE wallet walk for all five aggregates.
     // Previously each aggregate (balance/newmint/stake/unconfirmed/immature)
@@ -635,15 +639,17 @@ Value getinfo(const Array& params, bool fHelp)
     nSectionStart = RPCPerfTimeMicros(fRPCPerfTrace);
     // A degraded wallet must stay diagnosable: report zeros plus an explicit status
     // instead of aborting the whole getinfo or (previously) crashing in IsMine().
-    const bool walletDegraded = fWalletDegradedForStatus;
+    const bool walletDegraded = fWalletEnabled && fWalletDegradedForStatus;
     std::string walletDegradedReason;
     CWallet::Aggregates walletAgg;
-    if (walletDegraded)
+    if (fWalletEnabled && walletDegraded)
         walletDegradedReason = pwalletMain->strWalletDegradedReason;
-    else
+    else if (fWalletEnabled)
         walletAgg = pwalletMain->GetAggregates();
     nSectionMicros = RPCPerfTimeMicros(fRPCPerfTrace) - nSectionStart;
     nMeasuredMicros += nSectionMicros;
+    if (fWalletEnabled)
+    {
     obj.push_back(Pair("wallet_integrity", walletDegraded ? "degraded" : "ok"));
     // The numeric wallet fields below are NOT trustworthy while degraded: say so explicitly
     // instead of letting a reader mistake the zeros for a real balance.
@@ -663,25 +669,45 @@ Value getinfo(const Array& params, bool fHelp)
             arrFailures.push_back(pwalletMain->vWalletReadFailureSamples[i]);
         obj.push_back(Pair("wallet_integrity_read_failures", arrFailures));
     }
+    } // fWalletEnabled
+    else
+    {
+        // -disablewallet: the wallet is intentionally disabled -- not empty, corrupt or untrusted.
+        // Say so explicitly and never fabricate zero balances.
+        obj.push_back(Pair("wallet_enabled", false));
+        obj.push_back(Pair("wallet_status", "disabled"));
+    }
     if (fRPCPerfTrace)
         RPCPERF_LOG("RPCPERF rpc=getinfo section=wallet_aggregates duration_us=%lld\n",
                (long long)nSectionMicros);
-    const int64_t nBalance = walletAgg.balance;
-    obj.push_back(Pair("balance", ValueFromAmount(nBalance)));
+    if (fWalletEnabled)
+    {
+        const int64_t nBalance = walletAgg.balance;
+        obj.push_back(Pair("balance", ValueFromAmount(nBalance)));
 
-    obj.push_back(Pair("reserve", ValueFromAmount(nReserveBalance)));
+        obj.push_back(Pair("reserve", ValueFromAmount(nReserveBalance)));
 
-    const int64_t nNewMint = walletAgg.newmint;
-    obj.push_back(Pair("newmint", ValueFromAmount(nNewMint)));
+        const int64_t nNewMint = walletAgg.newmint;
+        obj.push_back(Pair("newmint", ValueFromAmount(nNewMint)));
 
-    const int64_t nStake = walletAgg.stake;
-    obj.push_back(Pair("stake", ValueFromAmount(nStake)));
+        const int64_t nStake = walletAgg.stake;
+        obj.push_back(Pair("stake", ValueFromAmount(nStake)));
 
-    const int64_t nUnconfirmed = walletAgg.unconfirmed;
-    obj.push_back(Pair("unconfirmed", ValueFromAmount(nUnconfirmed)));
+        const int64_t nUnconfirmed = walletAgg.unconfirmed;
+        obj.push_back(Pair("unconfirmed", ValueFromAmount(nUnconfirmed)));
 
-    const int64_t nImmature = walletAgg.immature;
-    obj.push_back(Pair("immature", ValueFromAmount(nImmature)));
+        const int64_t nImmature = walletAgg.immature;
+        obj.push_back(Pair("immature", ValueFromAmount(nImmature)));
+    }
+    else
+    {
+        obj.push_back(Pair("balance", Value()));
+        obj.push_back(Pair("reserve", Value()));
+        obj.push_back(Pair("newmint", Value()));
+        obj.push_back(Pair("stake", Value()));
+        obj.push_back(Pair("unconfirmed", Value()));
+        obj.push_back(Pair("immature", Value()));
+    }
 
     // S2-a: authoritative tip height read BY VALUE (fail-closed in authoritative
     // mode; the legacy global remains only for the non-authoritative harness).
@@ -750,15 +776,23 @@ Value getinfo(const Array& params, bool fHelp)
     obj.push_back(Pair("collateralnode",  fCollateralNode));
     obj.push_back(Pair("cnlock",        fCNLock));
 
-    nSectionStart = RPCPerfTimeMicros(fRPCPerfTrace);
-    int64_t nKeyPoolOldest = pwalletMain->GetOldestKeyPoolTime();
-    nSectionMicros = RPCPerfTimeMicros(fRPCPerfTrace) - nSectionStart;
-    nMeasuredMicros += nSectionMicros;
-    if (fRPCPerfTrace)
-        RPCPERF_LOG("RPCPERF rpc=getinfo section=keypool_oldest duration_us=%lld\n", (long long)nSectionMicros);
-    obj.push_back(Pair("keypoololdest", nKeyPoolOldest));
+    if (fWalletEnabled)
+    {
+        nSectionStart = RPCPerfTimeMicros(fRPCPerfTrace);
+        int64_t nKeyPoolOldest = pwalletMain->GetOldestKeyPoolTime();
+        nSectionMicros = RPCPerfTimeMicros(fRPCPerfTrace) - nSectionStart;
+        nMeasuredMicros += nSectionMicros;
+        if (fRPCPerfTrace)
+            RPCPERF_LOG("RPCPERF rpc=getinfo section=keypool_oldest duration_us=%lld\n", (long long)nSectionMicros);
+        obj.push_back(Pair("keypoololdest", nKeyPoolOldest));
 
-    obj.push_back(Pair("keypoolsize",   (int)pwalletMain->GetKeyPoolSize()));
+        obj.push_back(Pair("keypoolsize",   (int)pwalletMain->GetKeyPoolSize()));
+    }
+    else
+    {
+        obj.push_back(Pair("keypoololdest", Value()));
+        obj.push_back(Pair("keypoolsize",   Value()));
+    }
     obj.push_back(Pair("paytxfee",      ValueFromAmount(nTransactionFee)));
     obj.push_back(Pair("mininput",      ValueFromAmount(nMinimumInputValue)));
     obj.push_back(Pair("datadir",       GetDataDir().string()));
@@ -769,19 +803,22 @@ Value getinfo(const Array& params, bool fHelp)
         obj.push_back(Pair("debugnet",          fDebugNet));
         obj.push_back(Pair("debugchain",        fDebugChain));
     }
-    if (pwalletMain->IsCrypted())
+    if (fWalletEnabled)
     {
-        LOCK(cs_nWalletUnlockTime);
-        obj.push_back(Pair("unlocked_until", (int64_t)nWalletUnlockTime / 1000));
+        if (pwalletMain->IsCrypted())
+        {
+            LOCK(cs_nWalletUnlockTime);
+            obj.push_back(Pair("unlocked_until", (int64_t)nWalletUnlockTime / 1000));
+        }
+        if (!pwalletMain->IsCrypted())
+            obj.push_back(Pair("wallet_status", "unencrypted"));
+        if (!pwalletMain->IsLocked() && pwalletMain->IsCrypted() && !fWalletUnlockStakingOnly)
+            obj.push_back(Pair("wallet_status", "unlocked"));
+        if (!pwalletMain->IsLocked() && pwalletMain->IsCrypted() && fWalletUnlockStakingOnly)
+            obj.push_back(Pair("wallet_status", "stakingonly"));
+        if (pwalletMain->IsLocked() && pwalletMain->IsCrypted())
+            obj.push_back(Pair("wallet_status", "locked"));
     }
-    if (!pwalletMain->IsCrypted())
-        obj.push_back(Pair("wallet_status", "unencrypted"));
-    if (!pwalletMain->IsLocked() && pwalletMain->IsCrypted() && !fWalletUnlockStakingOnly)
-        obj.push_back(Pair("wallet_status", "unlocked"));
-    if (!pwalletMain->IsLocked() && pwalletMain->IsCrypted() && fWalletUnlockStakingOnly)
-        obj.push_back(Pair("wallet_status", "stakingonly"));
-    if (pwalletMain->IsLocked() && pwalletMain->IsCrypted())
-        obj.push_back(Pair("wallet_status", "locked"));
     obj.push_back(Pair("errors", GetWarnings("statusbar")));
 
     if (fExtended)
@@ -2728,7 +2765,7 @@ Value validatepubkey(const Array& params, bool fHelp)
             Object detail = boost::apply_visitor(DescribeAddressVisitor(mine), dest);
             ret.insert(ret.end(), detail.begin(), detail.end());
         }
-        if (pwalletMain->mapAddressBook.count(dest))
+        if (pwalletMain && pwalletMain->mapAddressBook.count(dest))
             ret.push_back(Pair("account", pwalletMain->mapAddressBook[dest]));
     }
     return ret;

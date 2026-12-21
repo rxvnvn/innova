@@ -107,6 +107,15 @@ bool CDBEnv::Open(fs::path pathEnv_)
     if (fDbEnvInit)
         return true;
 
+    // -disablewallet: with -disablewallet the wallet BDB environment must never be created
+    // or opened. This is a defense-in-depth guard: init skips the open, and any stray
+    // CWalletDB construction would fail closed here instead of creating database/.
+    if (fDisableWallet)
+    {
+        printf("CDBEnv::Open refused: wallet disabled (-disablewallet)\n");
+        return false;
+    }
+
     if (fShutdown)
         return false;
 
