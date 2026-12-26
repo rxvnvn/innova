@@ -337,4 +337,96 @@ BOOST_AUTO_TEST_CASE(fallback_no_enabled_returns_empty_fail_closed)
     BOOST_CHECK(SelectFallbackCollateralnodePayee(v, 1001).empty());
 }
 
+/** OWNER regression (wallet A vs external wallet B):
+ *  - wallet A owns its own key; miningaddress belongs to a DIFFERENT wallet B
+ *    whose private key is never imported into A;
+ *  - validateaddress-equivalent IsMine(B) is false in A (own stays true);
+ *  - payouts/miningaddress changes never alter wallet A's balance;
+ *  - changing miningaddress between two external addresses changes nothing. */
+BOOST_AUTO_TEST_CASE(external_miningaddress_never_changes_wallet_balance_or_ismine)
+{
+    // Wallet A: fresh own key.
+    CPubKey ownPub = pwalletMain->GenerateNewKey();
+    CBitcoinAddress ownAddr;
+    BOOST_REQUIRE(ownAddr.Set(ownPub.GetID()));
+
+    // Wallet B: key generated outside wallet A, never added to it.
+    CKey extKey;
+    extKey.MakeNewKey(true);
+    CBitcoinAddress extAddr;
+    BOOST_REQUIRE(extAddr.Set(extKey.GetPubKey().GetID()));
+
+    const CScript ownScript = GetScriptForDestination(ownAddr.Get());
+    const CScript extScript = GetScriptForDestination(extAddr.Get());
+
+    // CWallet::IsMine takes CTxOut (validateaddress uses the same path).
+    auto walletOwns = [](const CScript& script) -> bool {
+        CTxOut out;
+        out.scriptPubKey = script;
+        return pwalletMain->IsMine(out) != MINE_NO;
+    };
+
+    BOOST_CHECK(walletOwns(ownScript));
+    BOOST_CHECK(!walletOwns(extScript));
+
+    const int64_t balBefore = pwalletMain->GetBalance();
+    const CWallet::Aggregates aggBefore = pwalletMain->GetAggregates();
+
+    // Set miningaddress to external B.
+    std::string strError;
+    BOOST_REQUIRE(ParseMiningPayoutAddress(extAddr.ToString(), strError));
+    BOOST_CHECK(sMinerFixedPayoutScript == extScript);
+    BOOST_CHECK_EQUAL(pwalletMain->GetBalance(), balBefore);
+    BOOST_CHECK(!walletOwns(extScript));
+    BOOST_CHECK(walletOwns(ownScript));
+
+    // A coinbase paying external B is not added to wallet A and does not
+    // change its balance or aggregates.
+    CTransaction coinbase;
+    coinbase.nVersion = 1;
+    coinbase.vin.resize(1);
+    coinbase.vin[0].prevout.SetNull();
+    coinbase.vin[0].scriptSig = CScript() << 1 << 0;
+    coinbase.vout.resize(1);
+    coinbase.vout[0].nValue = 50 * COIN;
+    coinbase.vout[0].scriptPubKey = extScript;
+    CBlock block;
+    block.nVersion = CBlock::CURRENT_VERSION;
+    block.nTime = 1234567890;
+    block.nBits = 0x1e0fffff;
+    block.vtx.push_back(coinbase);
+
+    bool fAdded = true;
+    {
+        LOCK(cs_main);
+        fAdded = pwalletMain->AddToWalletIfInvolvingMe(coinbase, &block, true);
+    }
+    BOOST_CHECK(!fAdded);
+    BOOST_CHECK_EQUAL(pwalletMain->GetBalance(), balBefore);
+    {
+        const CWallet::Aggregates aggAfter = pwalletMain->GetAggregates();
+        BOOST_CHECK_EQUAL(aggAfter.balance, aggBefore.balance);
+        BOOST_CHECK_EQUAL(aggAfter.immature, aggBefore.immature);
+    }
+
+    // Switch miningaddress to a DIFFERENT external address (wallet C):
+    // wallet A's balance and ownership must stay unchanged.
+    CKey ext2Key;
+    ext2Key.MakeNewKey(true);
+    CBitcoinAddress ext2Addr;
+    BOOST_REQUIRE(ext2Addr.Set(ext2Key.GetPubKey().GetID()));
+    const CScript ext2Script = GetScriptForDestination(ext2Addr.Get());
+    BOOST_REQUIRE(ParseMiningPayoutAddress(ext2Addr.ToString(), strError));
+    BOOST_CHECK(sMinerFixedPayoutScript == ext2Script);
+    BOOST_CHECK(!walletOwns(ext2Script));
+    BOOST_CHECK(!walletOwns(extScript));
+    BOOST_CHECK(walletOwns(ownScript));
+    BOOST_CHECK_EQUAL(pwalletMain->GetBalance(), balBefore);
+
+    // Clearing the option (legacy keypool path) does not alter balance either.
+    BOOST_REQUIRE(ParseMiningPayoutAddress("", strError));
+    BOOST_CHECK(sMinerFixedPayoutScript.empty());
+    BOOST_CHECK_EQUAL(pwalletMain->GetBalance(), balBefore);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
