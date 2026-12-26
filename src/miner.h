@@ -53,6 +53,30 @@ bool ParseMiningPayoutAddress(const std::string& strAddress, std::string& strErr
  *  value fails closed (never silently restores the legacy keypool path). */
 bool ValidateMiningPayoutOption(bool fOptionSet, const std::string& strAddress, std::string& strError);
 
+/** A collateralnode payout candidate for the PoW template fallback selector. */
+struct CNPayeeCandidate
+{
+    CScript scriptPubKey;   // payee script for this collateralnode
+    bool enabled;           // IsEnabled() at selection time
+    int nBlockLastPaid;     // last height paid (0 = never)
+    int nRank;              // rank from GetCollateralnodeRanks (tie-break)
+};
+
+/**
+ * Fallback PoW collateralnode payee selection when no winning vote is known.
+ *
+ * Legacy rule: pay the first candidate whose nBlockLastPaid is older than
+ * tipHeight-10. On a network where a single collateralnode is paid every
+ * block that rule can never match, and the old code fell through to a "burn"
+ * address that is NOT valid on mainnet -> GetScriptForDestination() returned
+ * an EMPTY scriptPubKey (anyone-can-spend) for the 65% collateralnode share.
+ * Instead, after the legacy pass we pick the enabled candidate with the
+ * oldest nBlockLastPaid (deterministic: lowest nRank on ties). Returns an
+ * empty script when no enabled candidate exists; callers MUST fail closed.
+ */
+CScript SelectFallbackCollateralnodePayee(const std::vector<CNPayeeCandidate>& candidates,
+                                          int tipHeight);
+
 
 /** Set an explicit coinbase extranonce and rebuild the merkle root. */
 void SetExtraNonce(CBlock* pblock, CBlockIndex* pindexPrev, unsigned int nExtraNonce);

@@ -274,4 +274,67 @@ BOOST_AUTO_TEST_CASE(explicit_empty_option_fails_closed)
     BOOST_CHECK(sMinerFixedPayoutScript.empty());
 }
 
+/** Regression: single collateralnode paid in the previous block must still be
+ *  selected. The legacy rule (nBlockLastPaid < tip-10) never matched on a
+ *  one-CN network and the miner emitted an EMPTY scriptPubKey (anyone-can-
+ *  spend) for the 65% collateralnode share. */
+static CNPayeeCandidate MakeCNCandidate(unsigned char seed, bool enabled,
+                                        int nBlockLastPaid, int nRank)
+{
+    CNPayeeCandidate c;
+    c.scriptPubKey.SetDestination(CKeyID(uint160(seed)));
+    c.enabled = enabled;
+    c.nBlockLastPaid = nBlockLastPaid;
+    c.nRank = nRank;
+    return c;
+}
+
+BOOST_AUTO_TEST_CASE(fallback_selects_recently_paid_cn)
+{
+    std::vector<CNPayeeCandidate> v;
+    v.push_back(MakeCNCandidate(0x11, true, 1000, 1));
+    CScript chosen = SelectFallbackCollateralnodePayee(v, 1001);
+    BOOST_CHECK(!chosen.empty());
+    BOOST_CHECK(chosen == v[0].scriptPubKey);
+}
+
+BOOST_AUTO_TEST_CASE(fallback_prefers_older_than_window)
+{
+    std::vector<CNPayeeCandidate> v;
+    v.push_back(MakeCNCandidate(0x11, true, 1000, 1));
+    v.push_back(MakeCNCandidate(0x22, true, 900, 2));
+    CScript chosen = SelectFallbackCollateralnodePayee(v, 1001);
+    BOOST_CHECK(chosen == v[1].scriptPubKey);
+}
+
+BOOST_AUTO_TEST_CASE(fallback_ignores_disabled_and_empty)
+{
+    std::vector<CNPayeeCandidate> v;
+    v.push_back(MakeCNCandidate(0x11, false, 0, 1));   // disabled, oldest
+    CNPayeeCandidate noScript = MakeCNCandidate(0x33, true, 0, 1);
+    noScript.scriptPubKey.clear();
+    v.push_back(noScript);                             // empty script
+    v.push_back(MakeCNCandidate(0x22, true, 999, 2));
+    CScript chosen = SelectFallbackCollateralnodePayee(v, 1001);
+    BOOST_CHECK(chosen == v[2].scriptPubKey);
+}
+
+BOOST_AUTO_TEST_CASE(fallback_ties_break_by_rank)
+{
+    std::vector<CNPayeeCandidate> v;
+    v.push_back(MakeCNCandidate(0x11, true, 995, 3));
+    v.push_back(MakeCNCandidate(0x22, true, 995, 1));
+    CScript chosen = SelectFallbackCollateralnodePayee(v, 1001);
+    BOOST_CHECK(chosen == v[1].scriptPubKey);
+}
+
+BOOST_AUTO_TEST_CASE(fallback_no_enabled_returns_empty_fail_closed)
+{
+    std::vector<CNPayeeCandidate> empty;
+    BOOST_CHECK(SelectFallbackCollateralnodePayee(empty, 1001).empty());
+    std::vector<CNPayeeCandidate> v;
+    v.push_back(MakeCNCandidate(0x11, false, 0, 1));
+    BOOST_CHECK(SelectFallbackCollateralnodePayee(v, 1001).empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

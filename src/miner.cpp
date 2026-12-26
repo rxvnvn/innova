@@ -93,6 +93,29 @@ bool ValidateMiningPayoutOption(bool fOptionSet, const std::string& strAddress, 
     return ParseMiningPayoutAddress(strAddress, strError);
 }
 
+CScript SelectFallbackCollateralnodePayee(const std::vector<CNPayeeCandidate>& candidates,
+                                          int tipHeight)
+{
+    for (const CNPayeeCandidate& c : candidates)
+    {
+        if (!c.enabled || c.scriptPubKey.empty())
+            continue;
+        if (c.nBlockLastPaid < tipHeight - 10)
+            return c.scriptPubKey;
+    }
+    const CNPayeeCandidate* best = NULL;
+    for (const CNPayeeCandidate& c : candidates)
+    {
+        if (!c.enabled || c.scriptPubKey.empty())
+            continue;
+        if (best == NULL ||
+            c.nBlockLastPaid < best->nBlockLastPaid ||
+            (c.nBlockLastPaid == best->nBlockLastPaid && c.nRank < best->nRank))
+            best = &c;
+    }
+    return best ? best->scriptPubKey : CScript();
+}
+
 //////////////////////////////////////////////////////////////////////////////
 
 int static FormatHashBlocks(void* pbuffer, unsigned int len)
@@ -418,28 +441,31 @@ CBlock* CreateNewBlock(CWallet* pwallet, bool fProofOfStake, int64_t* pFees,
                     LOCK(cs_collateralnodes);
                     if (vecCollateralnodes.size() > 0) {
                         GetCollateralnodeRanks(pindexBest);
+                        std::vector<CNPayeeCandidate> candidates;
+                        candidates.reserve(vecCollateralnodeScores.size());
                         BOOST_FOREACH(PAIRTYPE(int, CCollateralNode*)& s, vecCollateralnodeScores)
                         {
-                            if (s.second->nBlockLastPaid < pindexBest->nHeight - 10) {
-                                payee.SetDestination(s.second->pubkey.GetID());
-                                found = true;
-                                break;
-                            }
+                            CNPayeeCandidate c;
+                            c.scriptPubKey.SetDestination(s.second->pubkey.GetID());
+                            c.enabled = s.second->IsEnabled();
+                            c.nBlockLastPaid = s.second->nBlockLastPaid;
+                            c.nRank = s.second->nRank;
+                            candidates.push_back(c);
                         }
+                        payee = SelectFallbackCollateralnodePayee(candidates, nHeight);
+                        found = !payee.empty();
                     }
                 }
                 if (found) {
                     if (fDebug && fDebugCN) printf("CreateNewBlock: Found a collateralnode to pay: %s\n",payee.ToString(true).c_str());
                 } else {
-                    printf("CreateNewBlock: Failed to detect collateralnode to pay\n");
-                    // pay the burn address if it can't detect
-                    if (fDebug) printf("CreateNewBlock(): Failed to detect collateralnode to pay, burning coins.");
-                    std::string burnAddress;
-                    if (fTestNet) burnAddress = "8TestXXXXXXXXXXXXXXXXXXXXXXXXbCvpq";
-                    else burnAddress = "INNXXXXXXXXXXXXXXXXXXXXXXXXXZeeDTw";
-                    CBitcoinAddress burnAddr;
-                    burnAddr.SetString(burnAddress);
-                    payee = GetScriptForDestination(burnAddr.Get());
+                    // FAIL CLOSED: never build a template whose collateralnode
+                    // share has an empty scriptPubKey. The legacy burn constant
+                    // is not a valid mainnet address, so GetScriptForDestination
+                    // produced an EMPTY script (anyone-can-spend) and CheckBlock
+                    // accepted it as burnPayee - silently burning the 65% share.
+                    printf("CreateNewBlock: ERROR: no collateralnode payee available (fail closed, refusing template)\n");
+                    return NULL;
                 }
             }
 
