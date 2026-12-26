@@ -3350,10 +3350,24 @@ void SyncWithWallets(const CTransaction& tx, const CBlock* pblock, bool fUpdate,
 }
 
 // notify wallets about a new best chain
-void static SetBestChain(const CBlockLocator& loc)
+void static SetBestChain(const CBlockLocator& loc, int nHeight = -1)
 {
+    // Throttle wallet best-block locator writes: every write bumps the wallet
+    // DB version and makes ThreadFlushWalletDB close+checkpoint the whole
+    // wallet.dat ~2 s later (1.5-2.5 s of disk I/O per block). Default keeps
+    // the historical per-block behaviour (interval=1). A larger interval
+    // writes the locator at most every N blocks; a reorg (height going back)
+    // always writes immediately. The locator is only a rescan hint, so a
+    // crash loses at most N blocks of hint, never funds or tx state.
+    const int nInterval = GetArg("-walletbestblockinterval", 1);
+    static int nLastWrittenHeight = -1;
+    if (nInterval > 1 && nHeight >= 0 && nLastWrittenHeight >= 0 &&
+        nHeight >= nLastWrittenHeight && (nHeight - nLastWrittenHeight) < nInterval)
+        return;
     for (CWallet* pwallet : setpwalletRegistered)
         pwallet->SetBestChain(loc);
+    if (nHeight >= 0)
+        nLastWrittenHeight = nHeight;
 }
 
 // notify wallets about an updated transaction
@@ -9973,7 +9987,7 @@ bool CBlock::SetBestChain(CBlockIndex* pindexNew)
             ibdactivepath::GetCounters().wallet_callback_us_max,
             ibdactivepath::GetCounters().wallet_callback_count,
             "wallet_callback", pindexNew->nHeight);
-        ::SetBestChain(locator);
+        ::SetBestChain(locator, pindexNew->nHeight);
     }
 
     if (IbdHeadersControlPlaneEnabled())
