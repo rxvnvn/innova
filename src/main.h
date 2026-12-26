@@ -767,6 +767,15 @@ void ResendWalletTransactions(bool fForce = false);
 
 bool Finalise();
 
+/** Persist the deferred wallet best-block locator, if one is pending. */
+bool FlushWalletBestChainLocator(std::string& strErrorOut);
+bool HasPendingWalletLocator();
+int PendingWalletLocatorBlocks();
+void DeferWalletBestChain(const CBlockLocator& loc);
+// Test seams for wallet_locator_batch_tests.
+void ResetWalletLocatorBatchForTest();
+bool WalletLocatorBatchDueForTest();
+
 
 
 int GetInputAge(CTxIn& vin, CBlockIndex* pindex);

@@ -3349,11 +3349,106 @@ void SyncWithWallets(const CTransaction& tx, const CBlock* pblock, bool fUpdate,
         pwallet->AddToWalletIfInvolvingMe(tx, pblock, fUpdate);
 }
 
+// Deferred wallet best-block locator.
+// RESTORED from 8fc67d8c "ibd:[perf] batch the wallet best-block locator"
+// (lost when the V2 main.cpp rewrite replaced the old publish pipeline).
+// Each locator write bumps nWalletDBUpdated, and ThreadFlushWalletDB then
+// closes+checkpoints the whole wallet.dat ~2 s later (measured 1.5-2.5 s of
+// disk I/O per block; 929 flushes in ~2 h on production). Safe to batch: the
+// locator only lags the durable chain state and startup rescan catches it up;
+// in-flight shielded state is covered by the recovery outbox.
+static const int WALLET_LOCATOR_BATCH_BLOCKS_DEFAULT = 1000;
+static const int64_t WALLET_LOCATOR_BATCH_MAX_SECONDS = 30;
+
+static bool g_fPendingWalletLocator = false;
+static CBlockLocator g_pendingWalletLocator;
+static int g_nPendingWalletLocatorBlocks = 0;
+static int64_t g_nPendingWalletLocatorStarted = 0;
+
+static int WalletLocatorBatchBlocks()
+{
+    int nBatch = (int)GetArg("-walletlocatorbatch",
+                             WALLET_LOCATOR_BATCH_BLOCKS_DEFAULT);
+    if (nBatch < 0)
+        nBatch = 0;
+    return nBatch;
+}
+
+bool HasPendingWalletLocator()
+{
+    return g_fPendingWalletLocator;
+}
+
+int PendingWalletLocatorBlocks()
+{
+    return g_nPendingWalletLocatorBlocks;
+}
+
+// Same rule as the name-index cursor: flush on block count or on age, so a tip
+// follower stays near-current without a separate steady-state path.
+static bool WalletLocatorBatchDue()
+{
+    if (!g_fPendingWalletLocator)
+        return false;
+    if (WalletLocatorBatchBlocks() <= 0)
+        return true;
+    if (g_nPendingWalletLocatorBlocks >= WalletLocatorBatchBlocks())
+        return true;
+    return g_nPendingWalletLocatorStarted != 0 &&
+           GetTime() - g_nPendingWalletLocatorStarted >=
+               WALLET_LOCATOR_BATCH_MAX_SECONDS;
+}
+
+void DeferWalletBestChain(const CBlockLocator& loc)
+{
+    g_pendingWalletLocator = loc;
+    if (!g_fPendingWalletLocator)
+    {
+        g_fPendingWalletLocator = true;
+        g_nPendingWalletLocatorBlocks = 0;
+        g_nPendingWalletLocatorStarted = GetTime();
+    }
+    g_nPendingWalletLocatorBlocks++;
+}
+
+bool FlushWalletBestChainLocator(std::string& strErrorOut)
+{
+    strErrorOut.clear();
+    if (!g_fPendingWalletLocator)
+        return true;
+    for (CWallet* pwallet : setpwalletRegistered)
+        pwallet->SetBestChain(g_pendingWalletLocator);
+    g_fPendingWalletLocator = false;
+    g_nPendingWalletLocatorBlocks = 0;
+    g_nPendingWalletLocatorStarted = 0;
+    return true;
+}
+
+// Test seams (used by wallet_locator_batch_tests; no production callers).
+void ResetWalletLocatorBatchForTest()
+{
+    g_fPendingWalletLocator = false;
+    g_pendingWalletLocator = CBlockLocator();
+    g_nPendingWalletLocatorBlocks = 0;
+    g_nPendingWalletLocatorStarted = 0;
+}
+
+bool WalletLocatorBatchDueForTest()
+{
+    return WalletLocatorBatchDue();
+}
+
 // notify wallets about a new best chain
 void static SetBestChain(const CBlockLocator& loc)
 {
-    for (CWallet* pwallet : setpwalletRegistered)
-        pwallet->SetBestChain(loc);
+    DeferWalletBestChain(loc);
+    if (!WalletLocatorBatchDue())
+        return;
+    std::string strLocatorError;
+    if (!FlushWalletBestChainLocator(strLocatorError))
+        printf("SetBestChain() : could not persist the deferred wallet best-block "
+               "locator: %s; the next start rescans from the last durable one\n",
+               strLocatorError.c_str());
 }
 
 // notify wallets about an updated transaction
@@ -3392,6 +3487,15 @@ bool Finalise()
 
     //nTransactionsUpdated++;
     mempool.AddTransactionsUpdated(1);
+    {
+        // Persist the deferred locator while the wallet is still registered. A
+        // miss here only costs a catch-up rescan on the next start.
+        std::string strLocatorError;
+        if (!FlushWalletBestChainLocator(strLocatorError))
+            printf("Finalise() : could not persist the deferred wallet best-block "
+                   "locator: %s; the next start rescans from the last durable one\n",
+                   strLocatorError.c_str());
+    }
     bitdb.Flush(false);
     StopNode();
     bitdb.Flush(true);
