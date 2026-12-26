@@ -992,6 +992,8 @@ DBErrors CWalletDB::ZapWalletTx(CWallet* pwallet)
     return DB_LOAD_OK;
 }
 
+extern std::atomic<int> g_walletCommitActive;
+
 void ThreadFlushWalletDB(void* parg)
 {
     // Make this thread recognisable as the wallet flushing thread
@@ -1053,7 +1055,7 @@ void ThreadFlushWalletDB(void* parg)
                     mi++;
                 }
 
-                if (nRefCount == 0 && !fShutdown)
+                if (nRefCount == 0 && !fShutdown && g_walletCommitActive.load(std::memory_order_relaxed) == 0)
                 {
                     map<string, int>::iterator mi = bitdb.mapFileUseCount.find(strFile);
                     if (mi != bitdb.mapFileUseCount.end())

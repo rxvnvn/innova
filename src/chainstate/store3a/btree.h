@@ -12,6 +12,8 @@
 #include <map>
 #include <vector>
 #include <string>
+#include <atomic>
+#include <mutex>
 
 namespace cs { namespace store3a {
 
@@ -56,14 +58,14 @@ public:
     // encoded from FINAL child ids/hashes. Published pages are never overwritten,
     // and nothing becomes visible before the caller's MANIFEST/ACK.
     struct OverlayEnt { Node n; bool dirty = false; bool done = false; uint32_t newId = 0; Hash newHash{}; };
-    void beginOverlay() { overlayOn_ = true; }
-    bool overlayActive() const { return overlayOn_; }
-    size_t overlaySize() const { return ov_.size(); }
-    bool overlayOverflow() const { return ov_.size() >= overlayMax_; }
+    void beginOverlay() { std::lock_guard<std::recursive_mutex> lk(ovMu_); overlayOn_ = true; }
+    bool overlayActive() const { std::lock_guard<std::recursive_mutex> lk(ovMu_); return overlayOn_; }
+    size_t overlaySize() const { std::lock_guard<std::recursive_mutex> lk(ovMu_); return ov_.size(); }
+    bool overlayOverflow() const { std::lock_guard<std::recursive_mutex> lk(ovMu_); return ov_.size() >= overlayMax_; }
     bool overlayPut(const Key& k, const std::vector<uint8_t>& val, bool* needFinalize, ChainError* e);
     bool overlayErase(const Key& k, bool* needFinalize, ChainError* e);
     bool finalizeOverlay(ChainError* e);
-    void abortOverlay() { ov_.clear(); overlayOn_ = false; }
+    void abortOverlay() { std::lock_guard<std::recursive_mutex> lk(ovMu_); ov_.clear(); overlayOn_ = false; }
     ~BTree() { close(); }
     void close();
     bool create(const std::string& path, ChainError* e);   // new empty tree (page 0 = empty leaf)
@@ -81,7 +83,7 @@ public:
     bool rootIsLeaf() const { return rootIsLeaf_; }
     size_t rootCount() const { return rootCount_; }
     bool truncatedTail() const { return truncatedTail_; }     // R1: an unreferenced partial page was dropped at open
-    uint64_t pageReads() const { return reads_; }              // R1 instrumentation
+    uint64_t pageReads() const { return reads_.load(std::memory_order_relaxed); } // R1 instrumentation (thread-safe: concurrent readers)
     uint64_t pageWrites() const { return writes_; }
 
     bool get(const Key& k, std::vector<uint8_t>* val, bool* found, ChainError* e) const;
@@ -121,8 +123,21 @@ private:
     bool verifyRec(uint32_t id, const Hash& expect, ChainError* e) const;
     bool keysPrefixRec(uint32_t id, const Hash& expect, const Key& lo, const Key& hi, std::vector<Key>* out, ChainError* e) const;
 
+    // Threading contract:
+    //  - Read-only traversals (get/existsTxidPrefix/keysWithTxidPrefix/collectAll/
+    //    verifyAll) may run concurrently from mempool prefetch workers. readPage()
+    //    uses pread() on the shared descriptor and reads_ is atomic.
+    //  - Writers (put/erase/overlay*/finalizeOverlay/retireMovedToFree/close) and
+    //    every switch of root/page descriptors run under cs_main (single writer).
+    //    Callers hold cs_main for the whole read batch, so fd_, nextId_, rootId_,
+    //    rootHash_, rootIsLeaf_, rootCount_, writes_, freeList_ and commitRetired_
+    //    are stable for concurrent readers; they are not separately locked.
+    //  - ovMu_ is a leaf lock (lock order: cs_main -> ovMu_) taken only inside
+    //    readNodeVerified and the overlay mutators: the COW overlay map may be read
+    //    by prefetch workers while an active block-connect overlay is open.
     int fd_ = -1;
     // COW batch overlay (see OverlayEnt above): ~4 KiB per touched node, capped.
+    mutable std::recursive_mutex ovMu_;        // guards overlay state against parallel readers
     bool overlayOn_ = false;
     size_t overlayMax_ = 8192;                 // strict RAM bound (~33 MiB of pages)
     std::map<uint32_t, OverlayEnt> ov_;
@@ -135,7 +150,7 @@ private:
     bool truncatedTail_ = false;
     size_t partialAppendBytes_ = 0;
     size_t partialAppendOn_ = 0;
-    mutable uint64_t reads_ = 0;
+    mutable std::atomic<uint64_t> reads_{0};
     uint64_t writes_ = 0;
     std::vector<uint32_t> commitRetired_;   // pages retired by the current commit (CoW rewrites)
     std::deque<uint32_t> freeList_;          // reusable pages unreachable from ev. current root

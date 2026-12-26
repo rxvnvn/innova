@@ -7,6 +7,8 @@
 
 #include <malloc.h>   // Block Index V2: malloc_trim for authoritative arena release (Linux/glibc)
 #include <memory>     // A.13.4-R3 bounded CTxDB lifetime
+#include <cstdlib>    // -pfprefetch numeric validation
+#include <cerrno>     // -pfprefetch numeric validation
 #include "init.h"
 #include "blockacctrace.h"
 #include "blockindex_authoritative_live.h"
@@ -715,6 +717,7 @@ std::string HelpMessage()
         "  -upgradewallet         " + _("Upgrade wallet to latest format") + "\n" +
         "  -keypool=<n>           " + _("Set key pool size to <n> (default: 100)") + "\n" +
         "  -miningaddress=<addr>  " + _("Have PoW mining pay the block reward to this address instead of a keypool key (address may be external; invalid address aborts startup)") + "\n" +
+        "  -pfprefetch=<n>        " + _("Bounded parallel prevout prefetch worker count (0 = serial, max 8; default: 0)") + "\n" +
         "  -disablewallet        " + _("Run without a local wallet: wallet.dat is not created, opened or modified; wallet RPCs are disabled with a diagnostic; CPU mining requires -miningaddress") + "\n" +
         "  -rescan                " + _("Rescan the block chain for missing wallet transactions") + "\n" +
         "  -rescanfull            " + _("With -rescan, ignore the wallet birthday and scan the whole chain (recovers keys imported with a later timestamp)") + "\n" +
@@ -948,6 +951,20 @@ static bool AppInit2WithOutcome(bool& cleanExit)
                                                                 : std::string();
         if (!ValidateMiningPayoutOption(fMiningAddressSet, strMiningAddress, strMiningAddressError))
             return InitError(strMiningAddressError);
+    }
+
+    // Optional bounded parallel prevout prefetch (-pfprefetch=N, 0=serial, max 8).
+    // Validate ONCE at startup and fail closed on malformed/out-of-range values;
+    // the mempool check path re-parses the same mapArgs entry for worker count.
+    if (mapArgs.count("-pfprefetch"))
+    {
+        const std::string strPfPrefetch = mapArgs["-pfprefetch"];
+        char* pfEnd = NULL;
+        errno = 0;
+        const long pfVal = strtol(strPfPrefetch.c_str(), &pfEnd, 10);
+        if (strPfPrefetch.empty() || pfEnd == strPfPrefetch.c_str() || *pfEnd != '\0' ||
+            errno == ERANGE || pfVal < 0 || pfVal > 8)
+            return InitError(strprintf(_("Invalid -pfprefetch=%s: expected integer 0..8"), strPfPrefetch.c_str()));
     }
 
     // -disablewallet: -disablewallet -- full node without the local wallet.

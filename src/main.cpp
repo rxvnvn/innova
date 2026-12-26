@@ -6,6 +6,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "alert.h"
+#include "txlat.h"
 #include "bloom.h"
 #include "checkpoints.h"
 #include "blockindex_startup_ownership.h"
@@ -27,6 +28,8 @@
 #include "headersservededup.h"
 #include "getblocksservedinvzero.h"
 #include "kernel.h"
+#include <thread>   // bounded parallel prevout prefetch workers
+#include <atomic>   // prefetch worker coordination
 #include "chainstate/txloc/txloc.h"
 #include "collateral.h"
 #include "collateralnode.h"
@@ -4073,10 +4076,10 @@ int s16::V2OutpointUnspent(const uint256& txid, uint32_t n, bool* unspent)
 // overlay), and returns:
 //   0 = eligible (all inputs resolve; mapInputs holds Store3A/pool-backed prev
 //       txs for GetValueIn / P2SH sigops / AreInputsStandard);
-//   1 = INVALID (a required prevout was seen on-chain but is spent / malformed,
-//       or the Store3A authority errored — fail-closed, never orphan, no legacy);
+//   1 = INVALID (a required prevout was seen on-chain but is spent / malformed);
 //   2 = MISSING INPUTS (a required prevout is not yet known to Store3A or TX-LOC;
-//       *pfMissingInputs set => orphan candidate, as the legacy FetchInputs did).
+//       *pfMissingInputs set => orphan candidate, as the legacy FetchInputs did);
+//   3 = Store3A authority READ ERROR (fail-closed, never orphan, no legacy).
 // --------------------------------------------------------------------------
 struct s16_V2InputView;
 static int s16_V2MempoolCheckInputs(s16_V2InputView* view, const CTransaction& tx,
@@ -5915,6 +5918,10 @@ struct s16_V2InputView
     int32_t blockHeight;
     std::map<cs::OutPoint, cs::Coin> created;    // outputs of EARLIER in-block txs (spendable)
     std::map<cs::OutPoint, cs::Coin> consumed;   // outpoints already spent by earlier in-block txs
+    // Bounded per-operation prefetch cache for the mempool path.
+    // Only populated by the INNOVA_PF>0 branch; empty for the byte-for-byte
+    // serial default and for block connect.
+    std::map<cs::OutPoint, cs::Coin> prefetched;
 
     s16_V2InputView() : store(NULL), blockHeight(-1) {}
     bool armed() const { return store != NULL; }
@@ -5928,6 +5935,11 @@ struct s16_V2InputView
     {
         std::map<cs::OutPoint, cs::Coin>::const_iterator it = created.find(k);
         if (it != created.end()) { if (out) *out = it->second; if (local) *local = true; return true; }
+        if (g_reorgBranchOverlay == NULL && !prefetched.empty())
+        {
+            std::map<cs::OutPoint, cs::Coin>::const_iterator pi = prefetched.find(k);
+            if (pi != prefetched.end()) { if (out) *out = pi->second; if (local) *local = false; return true; }
+        }
         // ATOMIC-REORG (S1-d) ADAPTER: when the atomic-reorg V-phase has armed
         // the fork-state overlay, the coin truth is (added -> removed -> spent
         // -> Store3A). Store3A still holds the OLD tip-state UTXO set during the
@@ -6054,6 +6066,51 @@ struct s16_V2InputView
         return true;
     }
 
+    // Materialise MapPrevTx from already-resolved coins (bounded PF
+    // prefetch). Semantics are identical to v2MapPrevTx() above; no second
+    // Store3A read is issued for the same vin.
+    bool v2MapPrevTxFromCoins(const CTransaction& tx, const std::vector<cs::Coin>& coins, MapPrevTx* out) const
+    {
+        out->clear();
+        if (coins.size() != tx.vin.size())
+            return false;
+        for (unsigned int i = 0; i < tx.vin.size(); ++i)
+        {
+            const COutPoint prevout = tx.vin[i].prevout;
+            const cs::Coin& coin = coins[i];
+            MapPrevTx::iterator mi = out->find(prevout.hash);
+            if (mi == out->end())
+            {
+                CTransaction txPrev;
+                CTxIndex txindex(CDiskTxPos(0, 0, 0), (unsigned int)prevout.n + 1);
+                for (unsigned int j = 0; j < txindex.vSpent.size(); ++j)
+                    txindex.vSpent[j] = CDiskTxPos(1, 1, 1);
+                txPrev.vout.resize(prevout.n + 1);
+                if (coin.fCoinBase)
+                    txPrev.vin.push_back(CTxIn());
+                else if (coin.fCoinStake)
+                {
+                    txPrev.vin.push_back(CTxIn(COutPoint(uint256(0), 0)));
+                    txPrev.vout[0] = CTxOut();
+                }
+                std::pair<MapPrevTx::iterator, bool> ins = out->insert(std::make_pair(prevout.hash,
+                    std::make_pair(txindex, txPrev)));
+                mi = ins.first;
+            }
+            CTransaction& txPrev = mi->second.second;
+            CTxIndex& txindex = mi->second.first;
+            if ((unsigned int)prevout.n >= txindex.vSpent.size())
+            {
+                txindex.vSpent.resize(prevout.n + 1, CDiskTxPos(1, 1, 1));
+                txPrev.vout.resize(prevout.n + 1);
+            }
+            txindex.vSpent[prevout.n] = CDiskTxPos();
+            txPrev.vout[prevout.n].nValue = coin.value;
+            txPrev.vout[prevout.n].scriptPubKey = CScript(coin.script.begin(), coin.script.end());
+        }
+        return true;
+    }
+
     // ---------------------------------------------------------------------------
     // S2.0-M2-c: STORE3A-BACKED COIN-AGE (ppcoin CTransaction::GetCoinAge V2 twin).
     //
@@ -6135,26 +6192,163 @@ static int s16_V2MempoolCheckInputs(s16_V2InputView* view, const CTransaction& t
     }
 
     // (2) Presence / spent-vs-missing classification for every transparent prevout.
-    for (const CTxIn& tin : tx.vin)
+    // Optional bounded parallel prefetch: -pfprefetch=N (0=serial, max 8).
+    // Default is 0, byte-for-byte serial path. Invalid values fail closed (rc=3).
+    // The INNOVA_PF environment fallback is restricted to regtest (unit tests
+    // harnesses that do not parse node configuration arguments); on mainnet the
+    // setting exists only as the explicit -pfprefetch argument.
+    int pfT = 0;
+    if (mapArgs.count("-pfprefetch"))
     {
-        cs::OutPoint k; memcpy(k.txid.data(), tin.prevout.hash.begin(), 32); k.n = tin.prevout.n;
-        if (view->created.count(k)) continue;                               // pool ancestor -> ok
-        bool found = false; cs::Coin coin; cs::ChainError e;
-        if (!view->store->get(k, &coin, &found, &e)) return 1;              // Store3A authority error -> fail-closed
-        if (found) continue;                                                // confirmed unspent coin -> ok
-        // Store miss: the coin is absent (spent) OR not yet seen.  Distinguish via TX-LOC:
-        // a prev txid indexed on-chain with no unspent coin is an ALREADY-SPENT input -> reject;
-        // an unknown txid -> the tx may be an orphan (missing parent), set pfMissingInputs.
-        cs::Hash th; memcpy(th.data(), tin.prevout.hash.begin(), 32);
-        bool locFound = false;
-        if (txloc::g_txloc.opened())
+        const std::string pfArg = mapArgs["-pfprefetch"];
+        char* pfEnd = NULL;
+        errno = 0;
+        const long pfVal = strtol(pfArg.c_str(), &pfEnd, 10);
+        if (pfArg.empty() || pfEnd == pfArg.c_str() || *pfEnd != '\0' || errno == ERANGE || pfVal < 0 || pfVal > 8)
         {
-            txloc::Loc tl; txloc::ChainError te;
-            txloc::g_txloc.get(th.data(), &tl, &locFound, &te);
+            error("Invalid -pfprefetch=%s: expected integer 0..8 (fail-closed)", pfArg);
+            return 3;
         }
-        if (locFound) return 1;                                             // seen on-chain but not unspent => already spent => reject
-        if (pfMissingInputs) *pfMissingInputs = true;
-        return 2;                                                           // never seen => orphan candidate
+        pfT = (int)pfVal;
+    }
+    else if (fRegTest)
+    {
+        if (const char* pfEnv = getenv("INNOVA_PF"))
+        {
+            char* pfEnd = NULL;
+            errno = 0;
+            const long pfVal = strtol(pfEnv, &pfEnd, 10);
+            if (pfEnd == pfEnv || *pfEnd != '\0' || errno == ERANGE || pfVal < 0 || pfVal > 8)
+            {
+                error("Invalid INNOVA_PF=%s on regtest: expected integer 0..8 (fail-closed)", pfEnv);
+                return 3;
+            }
+            pfT = (int)pfVal;
+        }
+    }
+    if (pfT == 0)
+    {
+        for (const CTxIn& tin : tx.vin)
+        {
+            cs::OutPoint k; memcpy(k.txid.data(), tin.prevout.hash.begin(), 32); k.n = tin.prevout.n;
+            if (view->created.count(k)) continue;                               // pool ancestor -> ok
+            bool found = false; cs::Coin coin; cs::ChainError e;
+            if (!view->store->get(k, &coin, &found, &e)) return 3;              // Store3A authority error -> fail-closed
+            if (found) continue;                                                // confirmed unspent coin -> ok
+            cs::Hash th; memcpy(th.data(), tin.prevout.hash.begin(), 32);
+            bool locFound = false;
+            if (txloc::g_txloc.opened())
+            {
+                txloc::Loc tl; txloc::ChainError te;
+                txloc::g_txloc.get(th.data(), &tl, &locFound, &te);
+            }
+            if (locFound) return 1;                                             // seen on-chain but not unspent => already spent => reject
+            if (pfMissingInputs) *pfMissingInputs = true;
+            return 2;                                                           // never seen => orphan candidate
+        }
+    }
+    else
+    {
+        const size_t pfWin = (size_t)pfT * 4u;
+        std::vector<cs::Coin> pfResolved(tx.vin.size());
+        std::vector<char> pfResolvedOk(tx.vin.size(), 0);
+        for (size_t i = 0; i < tx.vin.size(); ++i)
+        {
+            cs::OutPoint k; memcpy(k.txid.data(), tx.vin[i].prevout.hash.begin(), 32); k.n = tx.vin[i].prevout.n;
+            auto ci = view->created.find(k);
+            if (ci != view->created.end())
+            {
+                pfResolved[i] = ci->second;
+                pfResolvedOk[i] = 1;
+            }
+        }
+        size_t vinPos = 0;
+        while (vinPos < tx.vin.size())
+        {
+            std::vector<size_t> batchVin;
+            std::vector<cs::OutPoint> pfKeys;
+            while (vinPos < tx.vin.size() && pfKeys.size() < pfWin)
+            {
+                const CTxIn& tin = tx.vin[vinPos];
+                cs::OutPoint k; memcpy(k.txid.data(), tin.prevout.hash.begin(), 32); k.n = tin.prevout.n;
+                if (!view->created.count(k))
+                {
+                    batchVin.push_back(vinPos);
+                    pfKeys.push_back(k);
+                }
+                ++vinPos;
+            }
+            if (pfKeys.empty()) continue;
+            std::vector<cs::Coin> pfCoin(pfKeys.size());
+            std::vector<cs::ChainError> pfErr(pfKeys.size());
+            std::vector<uint8_t> pfOk(pfKeys.size(), 1), pfFound(pfKeys.size(), 0);
+            std::atomic<size_t> next(0);
+            std::atomic<bool> pfAbort(false);
+            auto pfWorker = [&]() noexcept {
+                try {
+                    for (;;) {
+                        size_t j = next.fetch_add(1);
+                        if (j >= pfKeys.size()) return;
+                        bool found = false;
+                        pfOk[j] = view->store->get(pfKeys[j], &pfCoin[j], &found, &pfErr[j]) ? 1 : 0;
+                        pfFound[j] = found ? 1 : 0;
+                    }
+                } catch (...) {
+                    pfAbort.store(true);
+                }
+            };
+            int nt = (pfT > (int)pfKeys.size()) ? (int)pfKeys.size() : pfT;
+            std::vector<std::thread> pfThreads;
+            pfThreads.reserve(nt);
+            bool pfThreadFail = false;
+            try {
+                for (int t = 0; t < nt; ++t) pfThreads.emplace_back(pfWorker);
+            } catch (...) {
+                pfThreadFail = true;
+            }
+            for (size_t t = 0; t < pfThreads.size(); ++t) pfThreads[t].join();
+            if (pfThreadFail) {
+                // Resource exhaustion must fail closed for this transaction, never abort the node.
+                try {
+                    for (size_t j = 0; j < pfKeys.size(); ++j) {
+                        bool found = false;
+                        pfOk[j] = view->store->get(pfKeys[j], &pfCoin[j], &found, &pfErr[j]) ? 1 : 0;
+                        pfFound[j] = found ? 1 : 0;
+                    }
+                } catch (...) {
+                    return 3;
+                }
+            }
+            if (pfAbort.load()) return 3;
+            for (size_t j = 0; j < pfKeys.size(); ++j)
+            {
+                const CTxIn& tin = tx.vin[batchVin[j]];
+                if (!pfOk[j]) return 3;
+                if (pfFound[j])
+                {
+                    pfResolved[batchVin[j]] = pfCoin[j];
+                    pfResolvedOk[batchVin[j]] = 1;
+                    view->prefetched[pfKeys[j]] = pfCoin[j];
+                    continue;
+                }
+                cs::Hash th; memcpy(th.data(), tin.prevout.hash.begin(), 32);
+                bool locFound = false;
+                if (txloc::g_txloc.opened())
+                {
+                    txloc::Loc tl; txloc::ChainError te;
+                    txloc::g_txloc.get(th.data(), &tl, &locFound, &te);
+                }
+                if (locFound) return 1;
+                if (pfMissingInputs) *pfMissingInputs = true;
+                return 2;
+            }
+        }
+        for (size_t i = 0; i < pfResolvedOk.size(); ++i)
+            if (!pfResolvedOk[i])
+                return 1;
+        if (!view->v2MapPrevTxFromCoins(tx, pfResolved, &mapInputs))
+            return 1;
+        return 0;
     }
 
     // (3) Materialise the prev-tx map for the legacy-style consumers. All coins now
@@ -6178,8 +6372,12 @@ static bool s16_V2MempoolAccept(CTransaction& tx, uint256& hash,
     MapPrevTx mapInputs;
     s16_V2InputView v2View;
     v2View.arm(s16::g_chainObserve.store, (int32_t)(pindexBest ? pindexBest->nHeight : -1));
-    int rc = s16_V2MempoolCheckInputs(&v2View, tx, mapInputs, pfMissingInputs);
+    int rc;
+    { txlat::ScopedSpan mpInputsSpan("mp_checkinputs");
+      rc = s16_V2MempoolCheckInputs(&v2View, tx, mapInputs, pfMissingInputs);
+      mpInputsSpan.set_a(rc); }
     if (rc == 2) return false;                                             // orphan candidate (pfMissingInputs set)
+    if (rc == 3) return error("CTxMemPool::accept() : Store3A authority READ ERROR %s (fail-closed)", hash.ToString().substr(0,10).c_str());
     if (rc == 1) return error("CTxMemPool::accept() : V2 input invalid/already-spent %s (Store3A/TX-LOC authority; no legacy fallback)", hash.ToString().substr(0,10).c_str());
     // (duplicate presence was checked by the caller before routing here)
 
@@ -6217,9 +6415,12 @@ static bool s16_V2MempoolAccept(CTransaction& tx, uint256& hash,
     }
 
     // Consensus input validation — Store3A-authoritative transparent path (V2).
-    if (!tx.ConnectInputs(mapInputs, mapUnused, CDiskTxPos(1,1,1), pindexBest,
-                          false, false, STANDARD_SCRIPT_VERIFY_FLAGS, true, &v2View))
-        return error("CTxMemPool::accept() : ConnectInputs failed %s (V2 Store3A)", hash.ToString().substr(0,10).c_str());
+    { txlat::ScopedSpan mpConnectSpan("mp_connectinputs");
+      const bool fCiOk = tx.ConnectInputs(mapInputs, mapUnused, CDiskTxPos(1,1,1), pindexBest,
+                          false, false, STANDARD_SCRIPT_VERIFY_FLAGS, true, &v2View);
+      mpConnectSpan.set_a(fCiOk ? 1 : 0);
+      if (!fCiOk)
+        return error("CTxMemPool::accept() : ConnectInputs failed %s (V2 Store3A)", hash.ToString().substr(0,10).c_str()); }
 
     if (!fOnlyCheckWithoutAdding)
     {
@@ -6246,6 +6447,7 @@ static bool s16_V2MempoolAcceptableInputs(CTransaction& tx, bool fLimitFree,
     v2View.arm(s16::g_chainObserve.store, (int32_t)(pindexBest ? pindexBest->nHeight : -1));
     int rc = s16_V2MempoolCheckInputs(&v2View, tx, mapInputs, pfMissingInputs);
     if (rc == 2) return false;                                             // orphan (missing input)
+    if (rc == 3) return error("AcceptableInputs : Store3A authority READ ERROR %s (fail-closed)", tx.GetHash().ToString().substr(0,10).c_str());
     if (rc == 1) return tx.DoS(100, error("AcceptableInputs : V2 input invalid/already-spent %s (Store3A/TX-LOC; no legacy fallback)", tx.GetHash().ToString().substr(0,10).c_str()));
 
     unsigned int nSigOps = tx.GetLegacySigOpCount();

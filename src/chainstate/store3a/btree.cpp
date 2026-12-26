@@ -119,7 +119,7 @@ bool BTree::readPage(uint32_t id, uint8_t* buf, ChainError* e) const {
     if (fd_<0){ setErr(e,ErrCode::NOT_OPEN,"btree"); return false; }
     if (id>=nextId_){ setErr(e,ErrCode::CORRUPT,"page id out of range "+std::to_string(id)); return false; }
     ssize_t r = ::pread(fd_, buf, PAGE_SIZE, (off_t)id*PAGE_SIZE);
-    reads_++;
+    reads_.fetch_add(1, std::memory_order_relaxed);
     if (r!=(ssize_t)PAGE_SIZE){ setErr(e,ErrCode::CORRUPT,"short page read "+std::to_string(id)); return false; }
     return true;
 }
@@ -129,9 +129,12 @@ bool BTree::readNodeVerified(uint32_t id, const Hash& expect, Node* n, ChainErro
     // its hash changes when it is published; serve the in-memory node. Authentication
     // is not weakened -- every page was verified when first loaded into the overlay,
     // and the parent/child hashes are recomputed at finalize time.
-    if (overlayOn_){
-        std::map<uint32_t, OverlayEnt>::const_iterator it = ov_.find(id);
-        if (it != ov_.end() && it->second.n.type != 0){ *n = it->second.n; return true; }
+    {
+        std::lock_guard<std::recursive_mutex> lk(ovMu_);
+        if (overlayOn_){
+            std::map<uint32_t, OverlayEnt>::const_iterator it = ov_.find(id);
+            if (it != ov_.end() && it->second.n.type != 0){ *n = it->second.n; return true; }
+        }
     }
     uint8_t buf[PAGE_SIZE]; if (!readPage(id,buf,e)) return false;
     if (!decodeNode(buf,n,e)) return false;
@@ -266,6 +269,7 @@ bool BTree::modRec(uint32_t id, const Hash& expect, const Key& k, const std::vec
 
 // ---------------------------------------------------------------- core overlay
 bool BTree::overlayPut(const Key& k, const std::vector<uint8_t>& val, bool* needFinalize, ChainError* e){
+    std::lock_guard<std::recursive_mutex> lk(ovMu_);
     *needFinalize = false;
     std::vector<uint32_t> path;
     uint32_t id = rootId_; Hash expect = rootHash_;
@@ -316,6 +320,7 @@ bool BTree::overlayPut(const Key& k, const std::vector<uint8_t>& val, bool* need
 }
 
 bool BTree::overlayErase(const Key& k, bool* needFinalize, ChainError* e){
+    std::lock_guard<std::recursive_mutex> lk(ovMu_);
     *needFinalize = false;
     std::vector<uint32_t> path;
     uint32_t id = rootId_; Hash expect = rootHash_;
@@ -355,6 +360,7 @@ bool BTree::overlayErase(const Key& k, bool* needFinalize, ChainError* e){
 // ids and hashes of its children. On any error the overlay is discarded and the
 // on-disk root still points at the last published generation (no orphan visibility).
 bool BTree::finalizeOverlay(ChainError* e){
+    std::lock_guard<std::recursive_mutex> lk(ovMu_);
     if (!overlayOn_) return true;
     const uint32_t oldRoot = rootId_;
     std::map<uint32_t, OverlayEnt>::iterator rt = ov_.find(oldRoot);

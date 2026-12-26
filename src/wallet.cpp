@@ -36,6 +36,12 @@
 #include <boost/numeric/ublas/matrix.hpp>
 #include <chrono>
 
+// Background wallet checkpoint must not contend with an in-flight
+// durable wallet commit (CommitTransaction -> AcceptToMemoryPool). Durable
+// commit still uses DB_TXN_SYNC; only the asynchronous checkpoint is deferred.
+std::atomic<int> g_walletCommitActive(0);
+namespace { struct ScopedWalletCommitActive { ScopedWalletCommitActive() { g_walletCommitActive.fetch_add(1, std::memory_order_relaxed); } ~ScopedWalletCommitActive() { g_walletCommitActive.fetch_sub(1, std::memory_order_relaxed); } }; }
+
 static int64_t RPCPerfTimeMicros(bool fEnabled)
 {
     if (!fEnabled)
@@ -5012,6 +5018,7 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
 // Call after CreateTransaction unless you want to abort
 bool CWallet::CommitTransaction(CWalletTx& wtxNew, CReserveKey& reservekey)
 {
+    ScopedWalletCommitActive commitActiveScope;
 
     if (!wtxNew.CheckTransaction())
     {
