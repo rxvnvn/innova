@@ -1533,7 +1533,15 @@ void CWalletTx::AddSupportingTransactions()
     static const size_t MAX_SUPPORT_WORKQUEUE = 20000;
 
     const int COPY_DEPTH = 3;
-    if (SetMerkleBranch() < COPY_DEPTH)
+    int nSelfDepth = 0;
+    // A wallet transaction with no recorded chain position (hashBlock == 0 and nIndex < 0 — e.g. a
+    // transaction just built by CreateTransaction, not yet broadcast) has nothing for
+    // SetMerkleBranch() to find: on a production wallet that lookup is a guaranteed miss in the
+    // tx-locator binary search (random preads across txloc.dat) and still returns the same 0.
+    // Transactions that carry a position keep the historical lookup unchanged.
+    if (hashBlock != 0 || nIndex >= 0)
+        nSelfDepth = SetMerkleBranch();
+    if (nSelfDepth < COPY_DEPTH)
     {
         vector<uint256> vWorkQueue;
         BOOST_FOREACH(const CTxIn& txin, vin)
