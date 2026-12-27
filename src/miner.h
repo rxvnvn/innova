@@ -77,6 +77,17 @@ struct CNPayeeCandidate
 CScript SelectFallbackCollateralnodePayee(const std::vector<CNPayeeCandidate>& candidates,
                                           int tipHeight);
 
+/**
+ * The collateralnode payee actually paid by a CreateNewBlock template, derived
+ * from its coinbase rather than re-computing the selection: when collateralnode
+ * payments are active CreateNewBlock appends the payee as the LAST coinbase
+ * output (miner.cpp, payments = txNew.vout.size() + 1). Returns an empty script
+ * when the template has no such output (coinbase-only template, pre-activation).
+ * Used by getblocktemplate so the reported "payee" always matches the block the
+ * miner can actually submit.
+ */
+CScript DeriveTemplateCollateralnodePayee(const CBlock& block);
+
 
 /** Set an explicit coinbase extranonce and rebuild the merkle root. */
 void SetExtraNonce(CBlock* pblock, CBlockIndex* pindexPrev, unsigned int nExtraNonce);

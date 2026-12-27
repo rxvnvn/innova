@@ -567,32 +567,20 @@ Value getblocktemplate(const Array& params, bool fHelp)
     if(fDebug && fDebugCN) { printf("GetBlockTemplate(): Collateralnode Payments : %i\n", bCollateralnodePayments); }
 
     if(!collateralnodePayments.GetBlockPayee(pindexPrev->nHeight+1, payee)){
-        //no collateralnode detected
-		bool found = false;
-                if (vecCollateralnodes.size() > 0) {
-                GetCollateralnodeRanks(pindexBest);
-                BOOST_FOREACH(PAIRTYPE(int, CCollateralNode*)& s, vecCollateralnodeScores)
-                {
-                        if (s.second->nBlockLastPaid < pindexBest->nHeight - 10) {
-                                payee.SetDestination(s.second->pubkey.GetID());
-                                found = true;
-                                break;
-                        }
-                }
-                }
-                if (found) {
-                    printf("CreateNewBlock: Found a collateralnode to pay: %s\n",payee.ToString(true).c_str());
-                } else {
-                    printf("CreateNewBlock: Failed to detect collateralnode to pay\n");
-                    // pay the burn address if it can't detect
-                    if (fDebug) printf("CreateNewBlock(): Failed to detect collateralnode to pay, burning coins.");
-                    std::string burnAddress;
-                    if (fTestNet) burnAddress = "8TestXXXXXXXXXXXXXXXXXXXXXXXXbCvpq";
-                    else burnAddress = "INNXXXXXXXXXXXXXXXXXXXXXXXXXZeeDTw";
-                    CBitcoinAddress burnAddr;
-                    burnAddr.SetString(burnAddress);
-                    payee = GetScriptForDestination(burnAddr.Get());
-                }
+        // The template coinbase was built by CreateNewBlock, which selects the
+        // collateralnode payee (SelectFallbackCollateralnodePayee) and appends it
+        // as the LAST coinbase output. Report exactly what the template pays.
+        // The previous duplicate selection here used the retired window rule
+        // (nBlockLastPaid < tip-10, never true on a one-CN network) and the
+        // invalid burn constant (empty scriptPubKey), so "payee" could disagree
+        // with the block actually mined and even advertised the burn address.
+        payee = DeriveTemplateCollateralnodePayee(*pblock);
+        if (!payee.empty()) {
+            CTxDestination address1;
+            ExtractDestination(payee, address1);
+            CBitcoinAddress address2(address1);
+            if (fDebug && fDebugCN) printf("GetBlockTemplate(): Collateralnode payee from template: %s\n", address2.ToString().c_str());
+        }
     }
     if (fDebug && fDebugNet) printf("getblock : payee = %i, bCollateralnode = %i\n",payee != CScript(),bCollateralnodePayments);
     if(payee != CScript()){
@@ -602,7 +590,7 @@ Value getblocktemplate(const Array& params, bool fHelp)
 		result.push_back(Pair("payee", address2.ToString().c_str()));
 		result.push_back(Pair("payee_amount", (int64_t)GetCollateralnodePayment(pindexPrev->nHeight+1, pblock->vtx[0].GetValueOut())));
 	  } else {
-        result.push_back(Pair("payee", fTestNet ? "8TestXXXXXXXXXXXXXXXXXXXXXXXXbCvpq" : "INNXXXXXXXXXXXXXXXXXXXXXXXXXZeeDTw"));
+        result.push_back(Pair("payee", ""));
 	result.push_back(Pair("payee_amount", (int64_t)GetCollateralnodePayment(pindexPrev->nHeight+1, pblock->vtx[0].GetValueOut())));
     }
 

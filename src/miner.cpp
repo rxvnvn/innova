@@ -116,6 +116,13 @@ CScript SelectFallbackCollateralnodePayee(const std::vector<CNPayeeCandidate>& c
     return best ? best->scriptPubKey : CScript();
 }
 
+CScript DeriveTemplateCollateralnodePayee(const CBlock& block)
+{
+    if (block.vtx.empty() || !block.vtx[0].IsCoinBase() || block.vtx[0].vout.size() < 2)
+        return CScript();
+    return block.vtx[0].vout.back().scriptPubKey;
+}
+
 //////////////////////////////////////////////////////////////////////////////
 
 int static FormatHashBlocks(void* pbuffer, unsigned int len)

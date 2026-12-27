@@ -429,4 +429,65 @@ BOOST_AUTO_TEST_CASE(external_miningaddress_never_changes_wallet_balance_or_ismi
     BOOST_CHECK_EQUAL(pwalletMain->GetBalance(), balBefore);
 }
 
+/** getblocktemplate reporting must never disagree with the template coinbase:
+ *  the collateralnode payee is the LAST coinbase output appended by
+ *  CreateNewBlock (the legacy duplicate selector could report the burn
+ *  address/empty script instead of the real payee). */
+BOOST_AUTO_TEST_CASE(template_payee_derived_from_coinbase)
+{
+    CScript cnScript;
+    cnScript.SetDestination(CKeyID(uint160(0xC9)));
+    CScript minerScript;
+    minerScript.SetDestination(CKeyID(uint160(0x35)));
+
+    // 2 outputs: [0] miner payout, [1] collateralnode payee (last).
+    {
+        CTransaction cb;
+        cb.nVersion = 1;
+        cb.vin.resize(1);
+        cb.vin[0].prevout.SetNull();
+        cb.vout.resize(2);
+        cb.vout[0].nValue = 5250000;
+        cb.vout[0].scriptPubKey = minerScript;
+        cb.vout[1].nValue = 9750000;
+        cb.vout[1].scriptPubKey = cnScript;
+        CBlock b;
+        b.vtx.push_back(cb);
+        BOOST_CHECK(DeriveTemplateCollateralnodePayee(b) == cnScript);
+    }
+    // 1 output only (pre-activation / no CN payment) -> empty.
+    {
+        CTransaction cb;
+        cb.nVersion = 1;
+        cb.vin.resize(1);
+        cb.vin[0].prevout.SetNull();
+        cb.vout.resize(1);
+        cb.vout[0].nValue = 15000000;
+        cb.vout[0].scriptPubKey = minerScript;
+        CBlock b;
+        b.vtx.push_back(cb);
+        BOOST_CHECK(DeriveTemplateCollateralnodePayee(b).empty());
+    }
+    // Empty template -> empty.
+    {
+        CBlock b;
+        BOOST_CHECK(DeriveTemplateCollateralnodePayee(b).empty());
+    }
+    // Non-coinbase first tx -> empty.
+    {
+        CTransaction tx;
+        tx.nVersion = 1;
+        tx.vin.resize(1);
+        tx.vin[0].prevout.hash = uint256(1);
+        tx.vin[0].prevout.n = 0;
+        tx.vout.resize(2);
+        tx.vout[0].nValue = 1;
+        tx.vout[1].nValue = 1;
+        tx.vout[1].scriptPubKey = cnScript;
+        CBlock b;
+        b.vtx.push_back(tx);
+        BOOST_CHECK(DeriveTemplateCollateralnodePayee(b).empty());
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
