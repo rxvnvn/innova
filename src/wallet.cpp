@@ -2069,9 +2069,12 @@ CWallet::Aggregates CWallet::GetAggregates() const
         {
             const CWalletTx* pcoin = &(*it).second;
 
-            const bool fTrusted = pcoin->IsTrusted();
+            // ONE by-value depth resolution per wallet tx for this pass (same pattern as
+            // AvailableCoins): IsTrusted()/GetBlocksToMaturity() reused the resolved depth
+            // instead of resolving the same hashBlock twice more.
             const int nDepth = pcoin->GetDepthInMainChain();
-            const int64_t nToMaturity = pcoin->GetBlocksToMaturity();
+            const bool fTrusted = pcoin->IsTrusted(nDepth);
+            const int64_t nToMaturity = pcoin->GetBlocksToMaturity(nDepth);
 
             // GetBalance()
             if (fTrusted)
@@ -2126,7 +2129,8 @@ int64_t CWallet::GetUnlockedBalance() const
         for (map<uint256, CWalletTx>::const_iterator it = mapWallet.begin(); it != mapWallet.end(); ++it) {
             const CWalletTx* pcoin = &(*it).second;
 
-            if (pcoin->IsTrusted() && pcoin->GetDepthInMainChain() > 0)
+            const int nDepth = pcoin->GetDepthInMainChain();
+            if (pcoin->IsTrusted(nDepth) && nDepth > 0)
             {
                 int64_t nCredit = pcoin->GetUnlockedCredit();
                 if (nCredit > 0 && nTotal > std::numeric_limits<int64_t>::max() - nCredit)
