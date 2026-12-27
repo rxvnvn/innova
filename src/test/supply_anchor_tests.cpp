@@ -269,4 +269,63 @@ BOOST_AUTO_TEST_CASE(sa_repeated_verification_is_stable_restart_shape)
     }
 }
 
+// The anchor matched at its own height, but the CURRENT tip must also be
+// plausible: a rebase after the anchor keeps the anchor intact (observed shape:
+// anchor matches while tip reports ~15.8k INN instead of ~11.1M).
+BOOST_AUTO_TEST_CASE(sa_tip_plausible_growth_is_verified)
+{
+    SAScope scope;
+    size_t n = 0;
+    const MoneySupplyAnchor* t = MoneySupplyAnchorTable(&n);
+    BOOST_REQUIRE(n >= 2);
+    const MoneySupplyAnchor& a = t[1];
+    const int32_t tip = a.height + 1000;
+    scope.chain.byHeight[a.height] = std::make_pair(std::string(a.hashHex), a.supply);
+    scope.chain.byHeight[tip] = std::make_pair(
+        std::string("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        a.supply + 1000LL * 15000000LL /* 0.15 INN/block * 1000 */);
+
+    std::string detail;
+    BOOST_CHECK(VerifyMoneySupplyAnchorsWithResolver(tip, SAResolve, &detail));
+    BOOST_CHECK_EQUAL(GetMoneySupplyVerification(NULL), (int)MONEY_SUPPLY_VERIFIED);
+}
+
+BOOST_AUTO_TEST_CASE(sa_tip_rebased_after_anchor_is_violation)
+{
+    SAScope scope;
+    size_t n = 0;
+    const MoneySupplyAnchor* t = MoneySupplyAnchorTable(&n);
+    BOOST_REQUIRE(n >= 2);
+    const MoneySupplyAnchor& a = t[1];
+    const int32_t tip = a.height + 1000;
+    scope.chain.byHeight[a.height] = std::make_pair(std::string(a.hashHex), a.supply);
+    // The 31-shaped anomaly: anchor matches, tip is a small re-based number.
+    scope.chain.byHeight[tip] = std::make_pair(
+        std::string("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"),
+        INT64_C(1582460382512));
+
+    std::string detail;
+    BOOST_CHECK_MESSAGE(!VerifyMoneySupplyAnchorsWithResolver(tip, SAResolve, &detail),
+                        "anchor match must not hide a re-based tip value");
+    BOOST_CHECK_EQUAL(GetMoneySupplyVerification(NULL), (int)MONEY_SUPPLY_VIOLATION);
+    BOOST_CHECK_MESSAGE(detail.find("outside the plausible growth range") != std::string::npos,
+                        "violation must explain the tip range check: " << detail);
+}
+
+BOOST_AUTO_TEST_CASE(sa_unreadable_tip_is_unreadable_not_verified)
+{
+    SAScope scope;
+    size_t n = 0;
+    const MoneySupplyAnchor* t = MoneySupplyAnchorTable(&n);
+    BOOST_REQUIRE(n >= 2);
+    const MoneySupplyAnchor& a = t[1];
+    const int32_t tip = a.height + 500;
+    scope.chain.byHeight[a.height] = std::make_pair(std::string(a.hashHex), a.supply);
+    // tip height intentionally absent -> resolver reports a read failure
+
+    std::string detail;
+    BOOST_CHECK(!VerifyMoneySupplyAnchorsWithResolver(tip, SAResolve, &detail));
+    BOOST_CHECK_EQUAL(GetMoneySupplyVerification(NULL), (int)MONEY_SUPPLY_UNREADABLE);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -8005,6 +8005,51 @@ bool VerifyMoneySupplyAnchorsWithResolver(int32_t tipHeight,
                       (long long)(snap.nMoneySupply - anchor->supply));
             return false;
         }
+        // The anchor record matched, but that alone does not prove the CURRENT
+        // value: a rebase AFTER the anchor height leaves the anchor intact and
+        // every later invariant self-consistent (observed on a remote node whose
+        // anchor matched while its tip reported ~15.8k INN instead of ~11.1M).
+        // Check the tip against a generous plausibility bound of growth from the
+        // anchor. This is accounting-only, never consensus.
+        if (tipHeight > anchor->height)
+        {
+            BlockIndexSnapshot tipSnap;
+            std::string tipErr;
+            if (!resolver(tipHeight, &tipSnap, &tipErr))
+            {
+                const std::string tmsg = strprintf(
+                    "money-supply tip record at height %d cannot be read (%s): supply stays UNVERIFIED",
+                    tipHeight, tipErr.empty() ? "active record unavailable" : tipErr.c_str());
+                SetMoneySupplyVerification(MONEY_SUPPLY_UNREADABLE, tmsg);
+                if (detail) *detail = tmsg;
+                LogPrintf("SUPPLY_TIP_UNRESOLVED height=%d detail=%s\n",
+                          tipHeight, tipErr.c_str());
+                return false;
+            }
+            const int64_t nSpan = (int64_t)tipHeight - (int64_t)anchor->height;
+            const __int128 delta = (__int128)tipSnap.nMoneySupply - (__int128)anchor->supply;
+            const __int128 kMaxGrowth = (__int128)nSpan * (__int128)(1000 * COIN);
+            if (delta < -(__int128)COIN || delta > kMaxGrowth)
+            {
+                const std::string msg = strprintf(
+                    "MONEY SUPPLY UNVERIFIED: anchor at height %d matches (%s INN) but the active tip at "
+                    "height %d carries %s INN (difference %s INN over %lld blocks) -- outside the "
+                    "plausible growth range from the anchor. The persisted supply accumulator has "
+                    "diverged from the chain and must be rebuilt before this value may be reported "
+                    "as valid.",
+                    anchor->height, FormatMoney(anchor->supply).c_str(), tipHeight,
+                    FormatMoney(tipSnap.nMoneySupply).c_str(),
+                    FormatMoney(tipSnap.nMoneySupply - anchor->supply).c_str(), (long long)nSpan);
+                SetMoneySupplyVerification(MONEY_SUPPLY_VIOLATION, msg);
+                if (detail) *detail = msg;
+                LogPrintf("SUPPLY_TIP_INVARIANT_VIOLATION tip_height=%d tip_recorded=%lld "
+                          "anchor_height=%d anchor_expected=%lld delta=%lld span=%lld\n",
+                          tipHeight, (long long)tipSnap.nMoneySupply, anchor->height,
+                          (long long)anchor->supply,
+                          (long long)(tipSnap.nMoneySupply - anchor->supply), (long long)nSpan);
+                return false;
+            }
+        }
         {
             std::string msg = strprintf("verified against independent anchor at height %d (%s): %s INN",
                                         anchor->height, anchor->hashHex,
