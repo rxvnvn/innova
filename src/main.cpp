@@ -16737,6 +16737,13 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
     else if (strCommand == "tx")
     {
+        // C1 (independent audit): CTxMemPool::accept requires cs_main, and the BTree read
+        // contract (btree.h:126-139) states callers hold cs_main for the whole read batch.
+        // The RPC path gets this lock from CRPCTable::execute (innovarpc.cpp:1456); this P2P
+        // branch had no cs_main, so a relayed tx could read the tree (especially with
+        // -pfprefetch worker threads) concurrently with a block-connect writer. cs_main is
+        // recursive, so the nested locks below are unchanged.
+        LOCK(cs_main);
         vector<uint256> vWorkQueue;
         vector<uint256> vEraseQueue;
         CTransaction tx;
