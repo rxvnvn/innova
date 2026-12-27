@@ -132,6 +132,16 @@ static bool GetTransparentStakingBalance(const CWallet& wallet,
         if (!pindexBest || wtx.nTime > pindexBest->GetBlockTime())
             continue;
 
+        // Credit first: a transaction that contributes no spendable staking credit
+        // cannot change the staking balance, so the expensive by-value staking
+        // maturity authority call is only made for the transactions that do
+        // contribute (a few hundred instead of every wallet transaction).
+        int64_t nCredit = 0;
+        if (!GetWalletTxStakingAvailableCredit(wallet, wtx, &nCredit))
+            return false;
+        if (nCredit <= 0)
+            continue;
+
         int nDepth = 0;
         int nBlocksToMaturity = 0;
         const ColdHotSeamResult r = GetWalletTxStakingMaturity(wtx, &nDepth, &nBlocksToMaturity);
@@ -140,10 +150,7 @@ static bool GetTransparentStakingBalance(const CWallet& wallet,
         if (nDepth < 1 || nBlocksToMaturity > 0)
             continue;
 
-        int64_t nCredit = 0;
-        if (!GetWalletTxStakingAvailableCredit(wallet, wtx, &nCredit))
-            return false;
-        if (nCredit > 0 && nTotal > std::numeric_limits<int64_t>::max() - nCredit)
+        if (nTotal > std::numeric_limits<int64_t>::max() - nCredit)
         {
             printf("ERROR: GetTransparentStakingBalance() : balance overflow detected\n");
             *outBalance = std::numeric_limits<int64_t>::max();
