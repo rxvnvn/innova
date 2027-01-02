@@ -35,6 +35,7 @@
 #include "collateralnode.h"
 #include "dandelion.h"
 #include "candidate_frontier.h"
+#include "duplicatefloodguard.h"
 #include "blockindex_hot_owner.h"
 #include "blockindex_residency_counters.h"
 #include "blockindex_authoritative_startup.h"
@@ -3050,6 +3051,28 @@ static void ObserveProcessBlockParent(const CBlock& block, int kind,
 
 static bool fAcceptBlockRejectTraceEnabled = false;
 
+// Authoritative duplicate-block handling: diagnostics for repeated duplicates.
+// Exact-count, one-line-per-window diagnostics for repeated duplicate block
+// deliveries. Real errors are never routed through these aggregators.
+static dupguard::DuplicateFloodLogAggregator g_dupFloodAccept(60000);
+static dupguard::DuplicateFloodLogAggregator g_dupFloodProcess(60000);
+// Set by ProcessBlock when the block was rejected as a definitive duplicate of
+// an authoritative V2 index record whose body is provably present. The P2P
+// message handler treats this exactly like a resident already-have duplicate:
+// it must NOT record the block as sync-rejected and must NOT arm a retry.
+static bool g_fProcessBlockLastDuplicateKnown = false;
+
+static void EmitDuplicateFloodSummary(const char* pszPath,
+                                      dupguard::DuplicateFloodLogAggregator& agg)
+{
+    uint64_t nEvents = 0, nDistinct = 0;
+    std::string sLast;
+    if (agg.TakeSummary(GetTimeMillis(), &nEvents, &nDistinct, &sLast))
+        printf("DUPLICATE_FLOOD_SUMMARY path=%s duplicate_events=%llu distinct_hashes=%llu last_hash=%s\n",
+               pszPath, (unsigned long long)nEvents,
+               (unsigned long long)nDistinct, sLast.c_str());
+}
+
 bool InitAcceptBlockRejectTrace(bool fEnabled)
 {
     fAcceptBlockRejectTraceEnabled = fEnabled;
@@ -3210,7 +3233,7 @@ static void TraceProcessBlockReject(CNode* pfrom, CBlock* pblock,
     const char* pszReason = ProcessBlockRejectReasonName(reason);
     ProcessBlockRejectTraceRemember(hash, pszReason);
     printf("PBREJECT time_us=%lld hash=%s prev=%s peer=%d reason=%s checkblock_reason=%s is_pos=%d dos=%d prev_in_index=%d prev_in_orphans=%d block_in_index=%d block_in_orphans=%d orphan_count_peer=%d stake_seen_index=%d stake_seen_orphan=%d sync_checkpoint=%d local_height=%d proof_of_stake_hash=%s stake_time=%u mapOrphanBlocksByPrev_count=%zu hashPrevBlock=%s existing_block_hash=%s existing_block_state=%s%s%s\n",
-           (long long)GetTimeMicros(), hash.ToString().c_str(), pblock->hashPrevBlock.ToString().c_str(), pfrom ? pfrom->GetId() : -1, pszReason, pszCheckBlockReason ? pszCheckBlockReason : "none", fIsPos ? 1 : 0, pblock->nDoS, mapBlockIndex.count(pblock->hashPrevBlock) ? 1 : 0, mapOrphanBlocks.count(pblock->hashPrevBlock) ? 1 : 0, mapBlockIndex.count(hash) ? 1 : 0, mapOrphanBlocks.count(hash) ? 1 : 0, nOrphanCountPeer, fStakeSeenIndex ? 1 : 0, fStakeSeenOrphan ? 1 : 0, Checkpoints::GetLastSyncCheckpoint() ? 1 : 0, nBestHeight, fIsPos ? stake.first.ToString().c_str() : uint256(0).ToString().c_str(), fIsPos ? stake.second : 0, mapOrphanBlocksByPrev.count(hash), pblock->hashPrevBlock.ToString().c_str(), hashExisting.ToString().c_str(), pszExistingState, extra.empty() ? "" : " ", extra.c_str());
+           (long long)GetTimeMicros(), hash.ToString().c_str(), pblock->hashPrevBlock.ToString().c_str(), pfrom ? pfrom->GetId() : -1, pszReason, pszCheckBlockReason ? pszCheckBlockReason : "none", fIsPos ? 1 : 0, pblock->nDoS, mapBlockIndex.count(pblock->hashPrevBlock) ? 1 : 0, mapOrphanBlocks.count(pblock->hashPrevBlock) ? 1 : 0, mapBlockIndex.count(hash) ? 1 : 0, mapOrphanBlocks.count(hash) ? 1 : 0, nOrphanCountPeer, fStakeSeenIndex ? 1 : 0, fStakeSeenOrphan ? 1 : 0, Checkpoints::IsSyncCheckpointKnownQuiet() ? 1 : 0, nBestHeight, fIsPos ? stake.first.ToString().c_str() : uint256(0).ToString().c_str(), fIsPos ? stake.second : 0, mapOrphanBlocksByPrev.count(hash), pblock->hashPrevBlock.ToString().c_str(), hashExisting.ToString().c_str(), pszExistingState, extra.empty() ? "" : " ", extra.c_str());
 }
 
 
@@ -11453,26 +11476,38 @@ bool CBlock::AcceptBlock()
         std::string dupErr;
         const BlockIndexHotStatus dupStatus =
             liveDup->ResolveBlockSnapshot(hash, &dupSnapshot, &dupErr);
+        const dupguard::KnownBlockBodyDecision dupDec =
+            dupguard::DecideAuthoritativeKnownBlock(
+                true, (int)dupStatus, (int)BlockIndexHotStatus::OK,
+                (int)BlockIndexHotStatus::AUTHORITY_MISSING,
+                false, false);
         if (dupStatus == BlockIndexHotStatus::OK)
         {
             // Index presence alone does NOT prove the block BODY is on disk: a
             // by-value V2 record can exist while the body was never written.
             // Treat as duplicate ONLY when the body is provably readable at the
-            // recorded (nFile,nBlockPos); otherwise fall through so the normal
-            // path writes the body. Probe is HEADER-ONLY (no full-body read, no
-            // write) so the re-delivery path stays cheap and the L5
-            // write-amplification guard is preserved: a genuinely present block
-            // still short-circuits here and is never re-written.
+            // recorded (nFile,nBlockPos); otherwise keep the normal accept path
+            // so the missing body can be recovered.
             CBlock dupProbe;
-            if (dupProbe.ReadFromDisk(dupSnapshot.nFile, dupSnapshot.nBlockPos, false) &&
-                dupProbe.GetHash() == hash)
+            const bool fProbeOk =
+                dupProbe.ReadFromDisk(dupSnapshot.nFile, dupSnapshot.nBlockPos, false);
+            const bool fHashOk = fProbeOk && dupProbe.GetHash() == hash;
+            if (dupguard::DecideAuthoritativeKnownBlock(
+                    true, (int)dupStatus, (int)BlockIndexHotStatus::OK,
+                    (int)BlockIndexHotStatus::AUTHORITY_MISSING,
+                    fProbeOk, fHashOk) == dupguard::KNOWN_DECISION_BODY_PRESENT)
             {
-                TraceAcceptBlockReject(*this, dupSnapshot.height, ABREJECT_DUPLICATE);
-                return error("AcceptBlock() : block already in authoritative V2 index at height %d (%s)",
-                             dupSnapshot.height, hash.ToString().substr(0,20).c_str());
+                // Definitive duplicate: counted + one summary line per window,
+                // never one error tuple per delivery (flood guard).
+                g_dupFloodAccept.Note(hash.ToString(), GetTimeMillis());
+                EmitDuplicateFloodSummary("acceptblock", g_dupFloodAccept);
+                return false;
             }
-            // else: record without a provable body -> DO NOT short-circuit; fall
-            // through so WriteToDisk persists the body exactly once.
+            // else: record without a provable body -> keep the body-recovery
+            // path open (non-duplicate); this is an exceptional event and is
+            // reported verbatim (real error, never aggregated away).
+            printf("KNOWN_BODY_MISSING hash=%s height=%d action=accept_path_body_recovery\n",
+                   hash.ToString().substr(0, 20).c_str(), dupSnapshot.height);
         }
         if (dupStatus != BlockIndexHotStatus::AUTHORITY_MISSING)
         {
@@ -11482,6 +11517,7 @@ bool CBlock::AcceptBlock()
             return error("AcceptBlock() : authoritative duplicate lookup failed for %s: %s (fail closed)",
                          hash.ToString().substr(0,20).c_str(), dupErr.c_str());
         }
+        (void)dupDec;
     }
 
     // Get prev block index
@@ -12903,6 +12939,7 @@ bool RecoverFromInvalidatedBestChain()
 bool ProcessBlock(CNode* pfrom, CBlock* pblock)
 {
     AssertLockHeld(cs_main);
+    g_fProcessBlockLastDuplicateKnown = false;
     ObserveProcessBlockParent(*pblock, PROCESSBLOCK_PARENT_ENTRY);
 
     ibdactivepath::ActivePathTimer ibdProcessBlockTimer(
@@ -12943,6 +12980,61 @@ bool ProcessBlock(CNode* pfrom, CBlock* pblock)
         TraceProcessBlockReject(pfrom, pblock, PBREJECT_DUPLICATE_ORPHAN);
         ibdblocklatency::RecordBlockTerminal(hash, ibdblocklatency::OUTCOME_ALREADY_HAVE);
         return error("ProcessBlock() : already have block (orphan) %s", hash.ToString().substr(0,20).c_str());
+    }
+
+    // authoritative duplicate-block handling: authoritatively-known duplicate gate.
+    // BY_VALUE_AUTHORITATIVE mode keeps mapBlockIndex as a bounded resident
+    // window, so re-delivered historical/side blocks passed the checks above
+    // and were re-validated and logged (5-line tuple each) on every delivery,
+    // and were then recorded as sync-rejected and retried. Allocate the
+    // authoritative decision BEFORE consensus work:
+    //   * body provably present -> definitive duplicate: return early (no
+    //     CheckBlock/AcceptBlock work, no retry record, aggregated counters);
+    //   * index known but body not proven -> NOT a duplicate: keep the normal
+    //     path open so the missing body is recovered;
+    //   * authority failure -> fail closed (no DoS, no retry record).
+    if (g_fAuthoritativeStartup)
+    {
+        BlockIndexAuthoritativeLive* liveDupPB = GetAuthoritativeLiveAuthority();
+        if (!liveDupPB || !liveDupPB->IsOpen())
+        {
+            TraceProcessBlockReject(pfrom, pblock, PBREJECT_AUTHORITY_UNAVAILABLE);
+            ibdblocklatency::RecordBlockTerminal(hash, ibdblocklatency::OUTCOME_REJECTED);
+            return error("ProcessBlock() : authoritative duplicate authority unavailable (fail closed)");
+        }
+        BlockIndexSnapshot dupSnapPB;
+        std::string dupErrPB;
+        const BlockIndexHotStatus dupStPB =
+            liveDupPB->ResolveBlockSnapshot(hash, &dupSnapPB, &dupErrPB);
+        bool fProbeOkPB = false;
+        bool fHashOkPB = false;
+        if (dupStPB == BlockIndexHotStatus::OK)
+        {
+            CBlock probePB;
+            fProbeOkPB = probePB.ReadFromDisk(dupSnapPB.nFile, dupSnapPB.nBlockPos, false);
+            fHashOkPB = fProbeOkPB && probePB.GetHash() == hash;
+        }
+        const dupguard::KnownBlockBodyDecision decPB =
+            dupguard::DecideAuthoritativeKnownBlock(
+                true, (int)dupStPB, (int)BlockIndexHotStatus::OK,
+                (int)BlockIndexHotStatus::AUTHORITY_MISSING, fProbeOkPB, fHashOkPB);
+        if (decPB == dupguard::KNOWN_DECISION_BODY_PRESENT)
+        {
+            g_fProcessBlockLastDuplicateKnown = true;
+            ibdblocklatency::RecordBlockTerminal(hash, ibdblocklatency::OUTCOME_ALREADY_HAVE);
+            g_dupFloodProcess.Note(hash.ToString(), GetTimeMillis());
+            EmitDuplicateFloodSummary("processblock", g_dupFloodProcess);
+            return false;
+        }
+        if (decPB == dupguard::KNOWN_DECISION_AUTHORITY_ERROR)
+        {
+            TraceProcessBlockReject(pfrom, pblock, PBREJECT_AUTHORITY_UNAVAILABLE, NULL,
+                                    dupErrPB);
+            ibdblocklatency::RecordBlockTerminal(hash, ibdblocklatency::OUTCOME_REJECTED);
+            return error("ProcessBlock() : authoritative duplicate lookup failed for %s: %s (fail closed)",
+                         hash.ToString().substr(0,20).c_str(), dupErrPB.c_str());
+        }
+        // UNKNOWN or BODY_MISSING: continue normal validation/accept path.
     }
 
 
@@ -13993,8 +14085,37 @@ bool static AlreadyHave(const CInv& inv)
         }
 
     case MSG_BLOCK:
-        return mapBlockIndex.count(inv.hash) ||
-               mapOrphanBlocks.count(inv.hash);
+        if (mapBlockIndex.count(inv.hash) || mapOrphanBlocks.count(inv.hash))
+            return true;
+        if (g_fAuthoritativeStartup)
+        {
+            // authoritative duplicate-block handling: mapBlockIndex is a bounded
+            // resident window, so a known historical/side block looked "new"
+            // and was re-requested forever. Ask the durable by-value V2
+            // authority instead. Only a provable BODY counts as already-have
+            // (so a missing body can still be fetched); unknown -> request;
+            // authority failure -> fail closed (never re-request).
+            BlockIndexAuthoritativeLive* liveKnown = GetAuthoritativeLiveAuthority();
+            if (!liveKnown || !liveKnown->IsOpen())
+                return true;
+            BlockIndexSnapshot snapKnown;
+            std::string errKnown;
+            const BlockIndexHotStatus stKnown =
+                liveKnown->ResolveBlockSnapshot(inv.hash, &snapKnown, &errKnown);
+            if (stKnown == BlockIndexHotStatus::OK)
+            {
+                CBlock bodyProbe;
+                const bool fProbeOk =
+                    bodyProbe.ReadFromDisk(snapKnown.nFile, snapKnown.nBlockPos, false);
+                const bool fHashOk = fProbeOk && bodyProbe.GetHash() == inv.hash;
+                return dupguard::DecideAuthoritativeKnownBlock(
+                           true, (int)stKnown, (int)BlockIndexHotStatus::OK,
+                           (int)BlockIndexHotStatus::AUTHORITY_MISSING,
+                           fProbeOk, fHashOk) == dupguard::KNOWN_DECISION_BODY_PRESENT;
+            }
+            return stKnown != BlockIndexHotStatus::AUTHORITY_MISSING;
+        }
+        return false;
     case MSG_COLLATERALNODE_WINNER:
         return mapSeenCollateralnodeVotes.count(inv.hash);
     }
@@ -17036,9 +17157,16 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             }
         }
 
+        g_fProcessBlockLastDuplicateKnown = false;
         bool fAccepted = fStoredStakingMaterialization
             ? true
             : ProcessBlock(pfrom, &block);
+        // authoritative duplicate-block handling: a definitive authoritative
+        // duplicate was classified by value inside ProcessBlock. Treat it as an
+        // already-known delivery (satisfy the logical request; never record it
+        // as a sync-rejected block and never arm a retry).
+        if (!fAccepted && g_fProcessBlockLastDuplicateKnown)
+            fKnownBefore = true;
         if (fStoredStakingMaterialization)
             pwalletMain->PublishStakingMaterialization(
                 hashBlock, nStakingFile, nStakingBlockPos);

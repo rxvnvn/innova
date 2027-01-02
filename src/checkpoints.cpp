@@ -1590,6 +1590,20 @@ namespace Checkpoints
         return (nBestHeight >= pindexSync->nHeight + nCoinbaseMaturity ||
                 pindexSync->GetBlockTime() + nStakeMinAge < GetAdjustedTime());
     }
+
+    // authoritative duplicate-block handling: side-effect-free predicate for
+    // diagnostics only. In BY_VALUE_AUTHORITATIVE mode the synced checkpoint is
+    // intentionally non-resident, so the legacy GetLastSyncCheckpoint() emitted
+    // an ERROR line every time a trace line asked whether it was present.
+    bool IsSyncCheckpointKnownQuiet()
+    {
+        LOCK(cs_hashSyncCheckpoint);
+        if (hashSyncCheckpoint == 0)
+            return false;
+        if (g_fAuthoritativeStartup)
+            return IsAuthoritativeIndexedRecord(hashSyncCheckpoint);
+        return mapBlockIndex.count(hashSyncCheckpoint) != 0;
+    }
 }
 
 // ppcoin: sync-checkpoint master key

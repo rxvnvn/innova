@@ -22,6 +22,14 @@
 #include <boost/thread/thread.hpp>
 
 #include "checkpoints.h"
+#include "duplicatefloodguard.h"
+#include "blockindex_authoritative_live.h"
+#include "blockindex_authoritative_startup.h"
+#include "blockindex_v2_reader.h"
+#include "blockindex_generation_builder.h"
+#include "blockindex_generation_lifecycle.h"
+#include <cstdlib>
+#include <boost/filesystem.hpp>
 #include "ibdactivepath.h"
 #include "ibdefficiency.h"
 #include "ibdforensic.h"
@@ -14528,6 +14536,504 @@ BOOST_AUTO_TEST_CASE(getblocks_inv_reply_is_requested_over_getdata)
     fIbdHeaderScheduler = fSchedSaved;
     fIbdHeadersObserve = fObserveSaved;
     peer.ClearAskFor();
+}
+
+BOOST_AUTO_TEST_CASE(duplicate_flood_decision_table_keeps_body_recovery_and_fail_closed)
+{
+    using namespace dupguard;
+    const int OK = 0;        // BlockIndexHotStatus::OK
+    const int MISSING = 4;   // BlockIndexHotStatus::AUTHORITY_MISSING
+
+    // Legacy (non-authoritative) mode is untouched.
+    BOOST_CHECK(DecideAuthoritativeKnownBlock(false, OK, OK, MISSING, true, true) ==
+                KNOWN_DECISION_UNKNOWN);
+    // Known index + provable body => definitive duplicate.
+    BOOST_CHECK(DecideAuthoritativeKnownBlock(true, OK, OK, MISSING, true, true) ==
+                KNOWN_DECISION_BODY_PRESENT);
+    // Known index, body NOT provable => never a duplicate (body recovery stays open).
+    BOOST_CHECK(DecideAuthoritativeKnownBlock(true, OK, OK, MISSING, false, false) ==
+                KNOWN_DECISION_BODY_MISSING);
+    // Body read ok but hash mismatch => NOT provably the same body => recovery path.
+    BOOST_CHECK(DecideAuthoritativeKnownBlock(true, OK, OK, MISSING, true, false) ==
+                KNOWN_DECISION_BODY_MISSING);
+    // Definitively unknown => normal P2P path.
+    BOOST_CHECK(DecideAuthoritativeKnownBlock(true, MISSING, OK, MISSING, false, false) ==
+                KNOWN_DECISION_UNKNOWN);
+    // Any other authority status => fail closed (never UNKNOWN / never duplicate).
+    BOOST_CHECK(DecideAuthoritativeKnownBlock(true, 5, OK, MISSING, false, false) ==
+                KNOWN_DECISION_AUTHORITY_ERROR);
+    BOOST_CHECK(DecideAuthoritativeKnownBlock(true, 3, OK, MISSING, false, false) ==
+                KNOWN_DECISION_AUTHORITY_ERROR);
+}
+
+BOOST_AUTO_TEST_CASE(duplicate_flood_aggregator_exact_counts_one_summary_per_window)
+{
+    using namespace dupguard;
+    DuplicateFloodLogAggregator agg(60000);
+    uint64_t n = 0, d = 0;
+    std::string last;
+
+    // Window opens at t=1000; three events, two distinct hashes.
+    BOOST_CHECK(!agg.Note("h1", 1000));
+    BOOST_CHECK(!agg.Note("h2", 20000));
+    BOOST_CHECK(!agg.Note("h1", 30000));
+    BOOST_CHECK_EQUAL(agg.TotalEvents(), 3u);
+    BOOST_CHECK_EQUAL(agg.WindowEvents(), 3u);
+    BOOST_CHECK_EQUAL(agg.SummariesEmitted(), 0u);
+    BOOST_CHECK(!agg.TakeSummary(30999, &n, &d, &last)); // window not elapsed
+
+    // Fourth event at the window boundary: summary due.
+    BOOST_CHECK(agg.Note("h3", 61000));
+    BOOST_CHECK(agg.TakeSummary(61000, &n, &d, &last));
+    BOOST_CHECK_EQUAL(n, 4u);          // exact count, nothing dropped
+    BOOST_CHECK_EQUAL(d, 3u);          // exact distinct count
+    BOOST_CHECK_EQUAL(last, "h3");
+    BOOST_CHECK_EQUAL(agg.TotalEvents(), 4u);
+    BOOST_CHECK_EQUAL(agg.WindowEvents(), 0u);
+    BOOST_CHECK_EQUAL(agg.SummariesEmitted(), 1u);
+
+    // No duplicate summary without new events.
+    BOOST_CHECK(!agg.TakeSummary(120000, &n, &d, &last));
+
+    // A new window: the first event at/after the elapsed boundary schedules the
+    // summary; the caller emits it and the window restarts.
+    BOOST_CHECK(agg.Note("h4", 130000));       // boundary crossed -> summary due
+    BOOST_CHECK(agg.TakeSummary(130000, &n, &d, &last));
+    BOOST_CHECK_EQUAL(n, 1u);
+    BOOST_CHECK_EQUAL(d, 1u);
+    BOOST_CHECK_EQUAL(last, "h4");
+    BOOST_CHECK(!agg.Note("h5", 130001));      // inside the new window
+    BOOST_CHECK(!agg.Note("h4", 130002));
+    BOOST_CHECK(!agg.TakeSummary(189999, &n, &d, &last)); // not elapsed
+    BOOST_CHECK(agg.TakeSummary(190000, &n, &d, &last));
+    BOOST_CHECK_EQUAL(n, 2u);                  // exact, nothing dropped
+    BOOST_CHECK_EQUAL(d, 2u);
+    BOOST_CHECK_EQUAL(agg.SummariesEmitted(), 3u);
+    BOOST_CHECK_EQUAL(agg.TotalEvents(), 7u);
+}
+
+// ===========================================================================
+// Authoritative duplicate-block handling integration tests.
+//
+// The unit table above proves the pure decision function. These cases drive
+// the REAL changed paths with a REAL block body on disk and an ISOLATED
+// authoritative V2 generation (never the node datadir chain):
+//   * ProcessBlock authoritative duplicate gate (BODY_PRESENT short-circuit);
+//   * AcceptBlock / ProcessBlock missing-body path (BODY_MISSING must fall
+//     through to the normal accept path: the block is NOT a duplicate);
+//   * AlreadyHave through the real "inv" handler: known-with-body -> no
+//     getdata; known-without-body -> getdata requested (body recovery open);
+//   * the "block" handler does NOT record the definitive duplicate as a
+//     sync-rejected block (RecordRejectedBlockForSync);
+//   * authority unavailable/closed -> fail closed (no orphan admission, no
+//     rejected-sync record);
+//   * legacy mode control: the same block IS orphaned when authoritative mode
+//     is off, so the discriminator is the authoritative gate itself.
+// ===========================================================================
+
+// No established sync checkpoint: the one-time regtest genesis checkpoint
+// would otherwise arm the weak-work gate against the isolated fixture chain.
+struct DupFloodNoSyncCheckpoint
+{
+    uint256 saved;
+    DupFloodNoSyncCheckpoint() : saved(Checkpoints::hashSyncCheckpoint)
+    {
+        Checkpoints::hashSyncCheckpoint = uint256(0);
+    }
+    ~DupFloodNoSyncCheckpoint()
+    {
+        Checkpoints::hashSyncCheckpoint = saved;
+    }
+};
+
+static std::string DupFloodMakeTempRoot()
+{
+    char tmpl[] = "/tmp/innova-dupflood-XXXXXX";
+    char* d = mkdtemp(tmpl);
+    BOOST_REQUIRE(d != NULL);
+    return std::string(d);
+}
+
+static BlockIndexGenerationSourceRecord DupFloodMakeRecord(
+    const uint256& hash, const uint256& hashPrev, int height,
+    unsigned int nFile, unsigned int nBlockPos)
+{
+    BlockIndexRecord r;
+    r.hash = hash;
+    r.hashPrev = hashPrev;
+    r.hashMerkleRoot = uint256(0x1111UL + (unsigned)height);
+    r.height = height;
+    r.nFile = nFile;
+    r.nBlockPos = nBlockPos;
+    r.nFlags = 0;
+    r.nVersion = 5;
+    r.nTime = 1600000000u + (unsigned)height;
+    r.nBits = 0x1d00ffff;
+    r.nNonce = (unsigned)height;
+    BlockIndexGenerationSourceRecord s;
+    s.hash = hash;
+    s.record = r;
+    return s;
+}
+
+// Build an isolated generation: dummy chain 0..tipHeight-1 plus `tipRec` at
+// tipHeight (whose hash/nFile/nBlockPos point at a REAL block body).
+static void DupFloodBuildGeneration(const std::string& rootStr,
+                                    const BlockIndexGenerationSourceRecord& tipRec,
+                                    int tipHeight)
+{
+    BlockIndexGenerationSource src;
+    for (int h = 0; h < tipHeight; ++h)
+    {
+        const uint256 hv = uint256(0xD1000000UL + (unsigned)h);
+        const uint256 hp = (h == 0) ? uint256(0)
+                                    : uint256(0xD1000000UL + (unsigned)(h - 1));
+        BlockIndexGenerationSourceRecord s =
+            DupFloodMakeRecord(hv, hp, h, 1, 100u + (unsigned)h);
+        src.records.push_back(s);
+    }
+    BlockIndexGenerationSourceRecord tip = tipRec;
+    tip.record.height = tipHeight;
+    tip.record.hashPrev = (tipHeight == 0)
+                              ? uint256(0)
+                              : uint256(0xD1000000UL + (unsigned)(tipHeight - 1));
+    src.records.push_back(tip);
+    src.hashBestChain = tip.hash;
+    src.foundBestChain = true;
+
+    BlockIndexGenerationBuilder b;
+    BlockIndexGenerationStats stats;
+    std::string error;
+    const std::string buildDir =
+        BlockIndexGenerationManager::StagingPath(rootStr, 1);
+    BOOST_REQUIRE_MESSAGE(b.Build(src, buildDir, 1, &stats, &error), error);
+    b.Close();
+    std::string perr;
+    BOOST_REQUIRE_MESSAGE(
+        BlockIndexGenerationManager::PublishGeneration(rootStr, 1, &perr) ==
+            BLOCK_INDEX_LIFECYCLE_OK, perr);
+    BOOST_REQUIRE_MESSAGE(
+        BlockIndexGenerationManager::SelectGeneration(rootStr, 1, &perr) ==
+            BLOCK_INDEX_LIFECYCLE_OK, perr);
+}
+
+// Build a PoW block passing the regtest target, store its BODY on disk and
+// return the real (nFile, nBlockPos) of the stored body.
+static CBlock* DupFloodBuildStoredBlock(const uint256& hashPrev,
+                                        unsigned int nExtra,
+                                        unsigned int* pnFile,
+                                        unsigned int* pnBlockPos)
+{
+    CBlock b;
+    b.nVersion = 1;
+    b.nTime = (unsigned int)GetTime();
+    b.hashPrevBlock = hashPrev;
+    CTransaction coinbase;
+    coinbase.nVersion = 1;
+    coinbase.nTime = (int64_t)b.nTime;
+    coinbase.vin.resize(1);
+    coinbase.vin[0].prevout.SetNull();
+    coinbase.vin[0].scriptSig = CScript() << nExtra;
+    coinbase.vout.resize(1);
+    coinbase.vout[0].nValue = 0;
+    coinbase.vout[0].scriptPubKey = CScript() << OP_TRUE;
+    b.vtx.push_back(coinbase);
+    b.hashMerkleRoot = b.BuildMerkleTree();
+    unsigned int nBits = 0x1d00ffffU;
+    {
+        LOCK(cs_main);
+        if (pindexBest)
+            nBits = pindexBest->nBits;
+    }
+    b.nBits = nBits;
+    const uint256 hashTarget = CBigNum().SetCompact(b.nBits).getuint256();
+    bool fFound = false;
+    for (unsigned int n = 0; n < 0x400000U; ++n)
+    {
+        b.nNonce = n;
+        if (b.GetHash() <= hashTarget)
+        {
+            fFound = true;
+            break;
+        }
+    }
+    BOOST_REQUIRE(fFound);
+    CBlock* out = new CBlock(b);
+    {
+        LOCK(cs_main);
+        unsigned int nFile = 0, nBlockPos = 0;
+        const bool fWrote = out->WriteToDisk(nFile, nBlockPos);
+        BOOST_REQUIRE_MESSAGE(fWrote, "isolated fixture block WriteToDisk failed");
+        *pnFile = nFile;
+        *pnBlockPos = nBlockPos;
+    }
+    return out;
+}
+
+static void DupFloodEraseOrphan(const uint256& hash)
+{
+    LOCK(cs_main);
+    std::map<uint256, CBlock*>::iterator it = mapOrphanBlocks.find(hash);
+    if (it == mapOrphanBlocks.end())
+        return;
+    CBlock* block = it->second;
+    for (std::multimap<uint256, CBlock*>::iterator it2 =
+             mapOrphanBlocksByPrev.begin();
+         it2 != mapOrphanBlocksByPrev.end();)
+    {
+        if (it2->second == block)
+            mapOrphanBlocksByPrev.erase(it2++);
+        else
+            ++it2;
+    }
+    mapOrphanBlocks.erase(it);
+    delete block;
+}
+
+static void DupFloodSendInv(CNode& peer, const uint256& hash)
+{
+    std::vector<CInv> vInv;
+    vInv.push_back(CInv(MSG_BLOCK, hash));
+    CDataStream payload(SER_NETWORK, INIT_PROTO_VERSION);
+    payload << vInv;
+    CSerializeData payloadBytes;
+    payload.GetAndClear(payloadBytes);
+    const CSerializeData wire = FramedPayload("inv", payloadBytes);
+    {
+        LOCK(peer.cs_vRecvMsg);
+        BOOST_REQUIRE(peer.ReceiveMsgBytes((const char*)&wire[0], wire.size()));
+    }
+    {
+        LOCK(peer.cs_vRecvMsg);
+        BOOST_REQUIRE(ProcessMessages(&peer, criticalblock));
+    }
+}
+
+static void DupFloodSendBlock(CNode& peer, const CBlock& block)
+{
+    CDataStream payload(SER_NETWORK, INIT_PROTO_VERSION);
+    payload << block;
+    CSerializeData payloadBytes;
+    payload.GetAndClear(payloadBytes);
+    const CSerializeData wire = FramedPayload("block", payloadBytes);
+    {
+        LOCK(peer.cs_vRecvMsg);
+        BOOST_REQUIRE(peer.ReceiveMsgBytes((const char*)&wire[0], wire.size()));
+    }
+    {
+        LOCK(peer.cs_vRecvMsg);
+        BOOST_REQUIRE(ProcessMessages(&peer, criticalblock));
+    }
+}
+
+// (1) BODY_PRESENT: real ProcessBlock gate + real inv handler (AlreadyHave) +
+// real block handler (no RecordRejectedBlockForSync). Legacy control proves
+// the same block is otherwise orphaned.
+BOOST_AUTO_TEST_CASE(duplicate_flood_authoritative_integration_body_present)
+{
+    DupFloodNoSyncCheckpoint noEstablishedCkpt;
+    CNode peer(INVALID_SOCKET, TestPeerAddress(806), "dupflood-body-present",
+               true);
+    ScopedPeerSocket socketHolder(peer);
+    BOOST_REQUIRE(HandshakePeerFramed(peer, NODE_NETWORK, nBestHeight + 100));
+    CScopedAlreadyAskedFor isolatedAlreadyAskedFor;
+    CScopedOrphanCountByNode isolatedOrphanCounts;
+    ResetStalledSyncRecoveryStateForTesting();
+    const bool fSchedSaved = fIbdHeaderScheduler;
+    const bool fObserveSaved = fIbdHeadersObserve;
+    fIbdHeaderScheduler = false;
+    fIbdHeadersObserve = false;
+
+    const uint256 fakePrev = uint256((uint64_t)0x51D0F10000000000ULL + 1);
+    unsigned int nFile = 0, nBlockPos = 0;
+    CBlock* blk =
+        DupFloodBuildStoredBlock(fakePrev, 0x71, &nFile, &nBlockPos);
+    const uint256 hashB = blk->GetHash();
+
+    const std::string rootStr = DupFloodMakeTempRoot();
+    DupFloodBuildGeneration(
+        rootStr,
+        DupFloodMakeRecord(hashB, fakePrev, 0, nFile, nBlockPos), 4);
+
+    BlockIndexV2Reader reader;
+    BlockIndexV2ReaderOptions opts;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(reader.Open(rootStr, opts, &error), error);
+    BlockIndexAuthoritativeLive live;
+    BOOST_REQUIRE_MESSAGE(live.Open(rootStr, &reader, 2048, &error), error);
+
+    const bool savedAuth = g_fAuthoritativeStartup;
+    SetAuthoritativeLiveForTesting(&live);
+    g_fAuthoritativeStartup = true;
+
+    // Precondition: NOT resident in mapBlockIndex (authority is by value only).
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(mapBlockIndex.count(hashB), 0U);
+    }
+
+    // (a) ProcessBlock: definitive duplicate short-circuit (no consensus work).
+    {
+        bool fProcessed = true;
+        {
+            LOCK(cs_main);
+            fProcessed = ProcessBlock(NULL, blk);
+        }
+        BOOST_CHECK_MESSAGE(!fProcessed,
+                            "BODY_PRESENT duplicate must be short-circuited");
+    }
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(mapBlockIndex.count(hashB), 0U);
+        BOOST_CHECK_EQUAL(mapOrphanBlocks.count(hashB), 0U);
+    }
+    BOOST_CHECK(GetStalledSyncRecoveryStateForTesting().RejectedBlock() !=
+                hashB);
+
+    // (b) inv handler -> AlreadyHave true -> NO getdata for a known block.
+    DupFloodSendInv(peer, hashB);
+    BOOST_CHECK_EQUAL(QueuedBlockAskForCount(peer, hashB), 0u);
+
+    // (c) block handler: duplicate delivery must NOT be recorded for retry.
+    DupFloodSendBlock(peer, *blk);
+    BOOST_CHECK_MESSAGE(
+        GetStalledSyncRecoveryStateForTesting().RejectedBlock() != hashB,
+        "definitive duplicate must not enter RecordRejectedBlockForSync");
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(mapOrphanBlocks.count(hashB), 0U);
+        BOOST_CHECK_EQUAL(mapBlockIndex.count(hashB), 0U);
+    }
+
+    // (d) legacy control: authoritative OFF -> the same block is orphaned,
+    //     so the short-circuit above is the authoritative gate itself.
+    g_fAuthoritativeStartup = false;
+    {
+        bool fProcessedLegacy = false;
+        {
+            LOCK(cs_main);
+            fProcessedLegacy = ProcessBlock(NULL, blk);
+        }
+        BOOST_CHECK(fProcessedLegacy); // orphan admission returns true
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(mapOrphanBlocks.count(hashB), 1U);
+    }
+    g_fAuthoritativeStartup = savedAuth;
+    DupFloodEraseOrphan(hashB);
+    BOOST_CHECK(GetStalledSyncRecoveryStateForTesting().RejectedBlock() ==
+                uint256(0));
+
+    peer.ClearAskFor();
+    ClearAuthoritativeLiveForTesting();
+    g_fAuthoritativeStartup = savedAuth;
+    live.Close();
+    reader.Close();
+    delete blk;
+    fIbdHeaderScheduler = fSchedSaved;
+    fIbdHeadersObserve = fObserveSaved;
+    boost::system::error_code ec;
+    boost::filesystem::remove_all(rootStr, ec);
+}
+
+// (2) BODY_MISSING must NOT be a duplicate: ProcessBlock/AcceptBlock fall
+// through to the normal path (unknown parent -> orphan), inv handler asks for
+// the block (recovery open). AUTHORITY unavailable (closed) fails closed: no
+// orphan admission, no rejected-sync record.
+BOOST_AUTO_TEST_CASE(duplicate_flood_authoritative_integration_body_missing_and_authority_error)
+{
+    DupFloodNoSyncCheckpoint noEstablishedCkpt;
+    CNode peer(INVALID_SOCKET, TestPeerAddress(807), "dupflood-body-missing",
+               true);
+    ScopedPeerSocket socketHolder(peer);
+    BOOST_REQUIRE(HandshakePeerFramed(peer, NODE_NETWORK, nBestHeight + 100));
+    CScopedAlreadyAskedFor isolatedAlreadyAskedFor;
+    CScopedOrphanCountByNode isolatedOrphanCounts;
+    ResetStalledSyncRecoveryStateForTesting();
+    const bool fSchedSaved = fIbdHeaderScheduler;
+    const bool fObserveSaved = fIbdHeadersObserve;
+    fIbdHeaderScheduler = false;
+    fIbdHeadersObserve = false;
+
+    const uint256 fakePrev = uint256((uint64_t)0x51D0F20000000000ULL + 2);
+    unsigned int nFile = 0, nBlockPos = 0;
+    CBlock* blk =
+        DupFloodBuildStoredBlock(fakePrev, 0x72, &nFile, &nBlockPos);
+    const uint256 hashM = blk->GetHash();
+
+    // Record claims the block but points at a position with NO body.
+    const std::string rootStr = DupFloodMakeTempRoot();
+    DupFloodBuildGeneration(
+        rootStr,
+        DupFloodMakeRecord(hashM, fakePrev, 0, nFile,
+                           nBlockPos + 1000000u), 4);
+
+    BlockIndexV2Reader reader;
+    BlockIndexV2ReaderOptions opts;
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(reader.Open(rootStr, opts, &error), error);
+    BlockIndexAuthoritativeLive live;
+    BOOST_REQUIRE_MESSAGE(live.Open(rootStr, &reader, 2048, &error), error);
+
+    const bool savedAuth = g_fAuthoritativeStartup;
+    SetAuthoritativeLiveForTesting(&live);
+    g_fAuthoritativeStartup = true;
+
+    // (a) BODY_MISSING is NOT a duplicate: ProcessBlock/AcceptBlock fall
+    //     through; unknown parent => genuine orphan admission.
+    {
+        bool fProcessed = false;
+        {
+            LOCK(cs_main);
+            fProcessed = ProcessBlock(NULL, blk);
+        }
+        BOOST_CHECK(fProcessed);
+    }
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(mapOrphanBlocks.count(hashM), 1U);
+        BOOST_CHECK_EQUAL(mapBlockIndex.count(hashM), 0U);
+    }
+    DupFloodEraseOrphan(hashM);
+
+    // (b) inv handler -> AlreadyHave false (body not provable) -> getdata is
+    //     requested, so the missing body can still be fetched/recovered.
+    DupFloodSendInv(peer, hashM);
+    BOOST_CHECK_EQUAL(QueuedBlockAskForCount(peer, hashM), 1u);
+    peer.ClearAskFor();
+    {
+        LOCK(cs_mapAlreadyAskedFor);
+        mapAlreadyAskedFor.clear();
+    }
+    ResetStalledSyncRecoveryStateForTesting();
+
+    // (c) authority closed -> fail closed: no orphan, no sync-reject record.
+    live.Close();
+    {
+        bool fProcessed = true;
+        {
+            LOCK(cs_main);
+            fProcessed = ProcessBlock(NULL, blk);
+        }
+        BOOST_CHECK_MESSAGE(!fProcessed,
+                            "closed authority must fail closed, never accept/orphan");
+    }
+    {
+        LOCK(cs_main);
+        BOOST_CHECK_EQUAL(mapOrphanBlocks.count(hashM), 0U);
+        BOOST_CHECK_EQUAL(mapBlockIndex.count(hashM), 0U);
+    }
+    BOOST_CHECK(GetStalledSyncRecoveryStateForTesting().RejectedBlock() ==
+                uint256(0));
+
+    peer.ClearAskFor();
+    ClearAuthoritativeLiveForTesting();
+    g_fAuthoritativeStartup = savedAuth;
+    reader.Close();
+    delete blk;
+    fIbdHeaderScheduler = fSchedSaved;
+    fIbdHeadersObserve = fObserveSaved;
+    boost::system::error_code ec;
+    boost::filesystem::remove_all(rootStr, ec);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

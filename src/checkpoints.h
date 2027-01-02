@@ -65,6 +65,9 @@ namespace Checkpoints
     extern MapCheckpoints mapCheckpointsTestnet;
 
     CBlockIndex* GetLastSyncCheckpoint();
+    // Side-effect-free diagnostics predicate (no ERROR log on non-resident
+    // checkpoint in BY_VALUE_AUTHORITATIVE mode).
+    bool IsSyncCheckpointKnownQuiet();
     bool WriteSyncCheckpoint(const uint256& hashCheckpoint);
     bool AcceptPendingSyncCheckpoint();
 
